@@ -12,6 +12,7 @@ pub mod clock;
 pub mod config;
 pub mod error;
 pub mod protocol;
+pub mod rest;
 pub mod types;
 
 /// Indicates whether order-routing endpoints are enabled in this build.

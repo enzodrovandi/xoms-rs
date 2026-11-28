@@ -22,9 +22,11 @@ all = "deny"
 jiff = { version = "1.0", default-features = false, features = ["std", "serde"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 pyo3 = { version = "0.30" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 rust_decimal = { version = "1.43", default-features = false, features = ["std", "serde-str"] }
 secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 thiserror = "2.0"
+tokio = { version = "1.54", default-features = false, features = ["sync", "time"] }
 url = "2.5"

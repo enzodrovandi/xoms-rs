@@ -13,6 +13,14 @@ pub enum XomsError {
     /// Protocol parsing or serialization error.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
+
+    /// Authentication error against Primary / xOMS REST endpoints.
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+
+    /// REST transport, HTTP status, or response decoding error.
+    #[error(transparent)]
+    Rest(#[from] RestError),
 }
 
 /// Errors produced when validating runtime configuration and environment guards.
@@ -120,4 +128,87 @@ pub enum ProtocolError {
     /// Market data level was outside the supported range (`1..=5`).
     #[error("invalid market data level {0}; expected 1..=5")]
     InvalidLevel(u8),
+}
+
+/// Redacted errors returned during authentication against `/auth/getToken`.
+///
+/// Error messages intentionally exclude credentials, tokens, headers, and bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AuthError {
+    /// Transport or TLS failure while requesting an authentication token.
+    #[error("authentication request failed")]
+    RequestFailed,
+
+    /// Server rejected credentials with HTTP 401 Unauthorized.
+    #[error("authentication rejected with HTTP 401")]
+    Unauthorized,
+
+    /// Server responded with an unexpected non-success HTTP status code.
+    #[error("authentication failed with HTTP {0}")]
+    HttpStatus(u16),
+
+    /// Server returned 2xx without an `X-Auth-Token` header.
+    #[error("authentication response missing X-Auth-Token header")]
+    MissingAuthTokenHeader,
+
+    /// Server returned an empty or whitespace-only `X-Auth-Token` header.
+    #[error("authentication response contained an empty or invalid X-Auth-Token")]
+    InvalidAuthToken,
+}
+
+/// Errors produced by authenticated REST client operations.
+///
+/// Error messages intentionally exclude credentials, auth tokens, headers, and bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RestError {
+    /// Failed to obtain or refresh an authentication token.
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+
+    /// Endpoint path could not be joined safely onto the configured REST base URL.
+    #[error("invalid REST endpoint {path}: {reason}")]
+    InvalidEndpoint {
+        /// Requested endpoint path.
+        path: String,
+        /// Validation failure reason.
+        reason: String,
+    },
+
+    /// Transport, timeout, or TLS failure on an HTTP request.
+    #[error("REST request failed for {path}")]
+    RequestFailed {
+        /// Requested endpoint path.
+        path: String,
+    },
+
+    /// Server responded with a non-success HTTP status code.
+    #[error("REST request for {path} failed with HTTP {status}")]
+    HttpStatus {
+        /// Requested endpoint path.
+        path: String,
+        /// HTTP status code.
+        status: u16,
+    },
+
+    /// Server rate-limited the request with HTTP 429.
+    #[error("REST request for {path} rate-limited (HTTP 429)")]
+    RateLimited {
+        /// Requested endpoint path.
+        path: String,
+        /// Optional `Retry-After` delay in seconds.
+        retry_after_secs: Option<u64>,
+    },
+
+    /// Response body was not valid JSON for the requested endpoint.
+    #[error("invalid JSON response for {path}: {reason}")]
+    InvalidJson {
+        /// Requested endpoint path.
+        path: String,
+        /// Parser error description.
+        reason: String,
+    },
+
+    /// Decoded JSON payload violated protocol or catalog schema invariants.
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
 }

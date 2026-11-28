@@ -1,6 +1,6 @@
 //! Primary API / xOMS wire protocol codecs.
 
-mod decimal;
+pub(crate) mod decimal;
 pub mod error_frame;
 pub mod md;
 pub mod smd;
