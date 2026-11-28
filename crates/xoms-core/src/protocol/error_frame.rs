@@ -56,17 +56,26 @@ struct FrameHeader {
 pub fn parse_missing_product(description: &str) -> Option<ProductId> {
     let lower = description.to_ascii_lowercase();
     let start_prefix = "product ";
-    let start = lower.find(start_prefix)? + start_prefix.len();
-    let rest_lower = &lower[start..];
 
-    let end = MISSING_PRODUCT_SUFFIXES
+    let mut candidate_ends: Vec<usize> = MISSING_PRODUCT_SUFFIXES
         .iter()
-        .filter_map(|suffix| rest_lower.find(suffix))
-        .min()?;
+        .flat_map(|suffix| lower.match_indices(suffix).map(|(idx, _)| idx))
+        .collect();
+    candidate_ends.sort_unstable();
+    candidate_ends.dedup();
 
-    let raw_product = description[start..start + end].trim();
-    let (symbol, market_id) = raw_product.rsplit_once(':')?;
-    ProductId::new(symbol, market_id).ok()
+    for end in candidate_ends {
+        if let Some(pos) = lower[..end].rfind(start_prefix) {
+            let start = pos + start_prefix.len();
+            let raw_product = description[start..end].trim();
+            if let Some((symbol, market_id)) = raw_product.rsplit_once(':') {
+                if let Ok(product) = ProductId::new(symbol, market_id) {
+                    return Some(product);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Parses an inbound JSON WebSocket frame into [`InboundFrame`].
@@ -174,6 +183,22 @@ mod tests {
                 frame_type: Some("hb".to_owned()),
                 status: Some("OK".to_owned()),
             }
+        );
+    }
+
+    #[test]
+    fn extracts_missing_product_despite_preamble_word_product_or_extra_colons() {
+        assert_eq!(
+            parse_missing_product("Unknown product in request: Product SYNA:ROFX don't exist"),
+            Some(ProductId::rofx("SYNA").unwrap())
+        );
+        assert_eq!(
+            parse_missing_product("The product was not found: Product SYNA:ROFX don't exist"),
+            Some(ProductId::rofx("SYNA").unwrap())
+        );
+        assert_eq!(
+            parse_missing_product("Product FOO:BAR:ROFX don't exist"),
+            Some(ProductId::new("FOO:BAR", "ROFX").unwrap())
         );
     }
 }

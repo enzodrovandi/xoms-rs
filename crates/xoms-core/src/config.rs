@@ -596,4 +596,51 @@ mod tests {
             ConfigError::EmptyCredential("auth_token")
         );
     }
+
+    #[test]
+    fn host_guard_handles_explicit_ports_and_mixed_case_hosts() {
+        let remarket_ok = XomsConfig::new(
+            Environment::Remarket,
+            "https://api.ReMarkets.example.test:8443/v1",
+            "wss://api.ReMarkets.example.test:8443/",
+            synthetic_creds(),
+        );
+        assert!(remarket_ok.is_ok());
+
+        for env in [Environment::Live, Environment::broker_live("ECO").unwrap()] {
+            let err = XomsConfig::new(
+                env,
+                "https://api.ReMarkets.example.test:8443/v1",
+                "wss://api.ReMarkets.example.test:8443/",
+                synthetic_creds(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ConfigError::EnvironmentUrlMismatch { .. }));
+        }
+
+        let remarket_path_bypass = XomsConfig::new(
+            Environment::Remarket,
+            "https://api.broker.example.test:8443/remarkets",
+            "wss://api.ReMarkets.example.test:8443/",
+            synthetic_creds(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            remarket_path_bypass,
+            ConfigError::EnvironmentUrlMismatch {
+                field: "api_url",
+                ..
+            }
+        ));
+
+        for env in [Environment::Live, Environment::broker_live("ECO").unwrap()] {
+            let ok = XomsConfig::new(
+                env,
+                "https://api.broker.example.test:8443/remarkets",
+                "wss://api.broker.example.test:8443/",
+                synthetic_creds(),
+            );
+            assert!(ok.is_ok());
+        }
+    }
 }

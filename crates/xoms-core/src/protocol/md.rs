@@ -351,10 +351,10 @@ fn parse_book_levels(
     };
     let trimmed = rv.get().trim();
     if trimmed.starts_with('[') {
-        let levels: Vec<RawLevel> = serde_json::from_str(trimmed)
+        let levels: Vec<Option<RawLevel>> = serde_json::from_str(trimmed)
             .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
         let mut out = Vec::with_capacity(levels.len());
-        for lvl in levels {
+        for lvl in levels.into_iter().flatten() {
             if let Some(parsed) = convert_raw_level(field, lvl)? {
                 out.push(parsed);
             }
@@ -612,5 +612,22 @@ mod tests {
             Decimal::new(5025, 1)
         );
         assert!(quotes.t48h().is_none());
+    }
+
+    #[test]
+    fn tolerates_null_elements_inside_book_arrays() {
+        let payload = r#"{
+            "type": "Md",
+            "timestamp": 1700000000,
+            "instrumentId": { "symbol": "SYNA", "marketId": "ROFX" },
+            "marketData": {
+                "BI": [null, { "price": 100.5, "size": 2 }, { "price": null, "size": 1 }]
+            }
+        }"#;
+
+        let msg = MarketDataMessage::from_json(payload).unwrap();
+        assert_eq!(msg.bids.len(), 1);
+        assert_eq!(msg.bids[0].price, Decimal::new(1005, 1));
+        assert_eq!(msg.bids[0].size, Some(Decimal::new(2, 0)));
     }
 }
