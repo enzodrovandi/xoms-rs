@@ -42,8 +42,8 @@ Consultar [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) para el detalle técn
 
 ## Hoja de ruta (MVP)
 
-- **Etapa 0 (Actual)**: Base OSS, doble licencia, `cargo-deny`, CI local/remota, esqueleto del workspace y capa AI-friendly.
-- **Etapa 1**: Dominio y protocolo (`config` con guardas, secretos redactados, orden estricto `smd` y parser dual `Md` con `rust_decimal`).
+- **Etapa 0 (Completada)**: Base OSS, doble licencia, `cargo-deny`, CI local/remota, esqueleto del workspace y capa AI-friendly.
+- **Etapa 1 (Completada)**: Dominio y protocolo (`config` con guardas, secretos redactados, `Clock`, `BymaSettlementQuotes`, orden estricto `smd`, parser dual `Md` con `rust_decimal` y `jiff::Timestamp`, y parser de errores `status: ERROR`).
 - **Etapa 2**: Cliente REST asíncrono (`auth` con TTL y `catalog` sobre `rustls`).
 - **Etapa 3**: Motor WebSocket con trait `WsTransport`, `FakeTransport`, reconexión con jitter, conflación y aislamiento ante *batch poisoning*.
 - **Etapa 4**: API completa en `pyxoms` y benchmarks de latencia.

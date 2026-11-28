@@ -43,7 +43,7 @@ See [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) for the rationale behind th
 ## Roadmap
 
 - **Stage 0 (Done)**: OSS governance, dual license, `cargo-deny`, CI parity (`scripts/ci-local.sh`), workspace skeleton, and AI integration layer.
-- **Stage 1**: Domain & protocol (`config` environment guards, `SecretString`, strict `smd` field ordering, dual `Md` parser with `rust_decimal`).
+- **Stage 1 (Done)**: Domain & protocol (`config` environment guards, `SecretString`, `Clock`, `BymaSettlementQuotes`, strict `smd` field ordering, dual `Md` parser with `rust_decimal` and `jiff::Timestamp`, and `status: ERROR` missing-product parser).
 - **Stage 2**: Async REST client (`auth` token lifecycle & instrument `catalog` over `rustls`).
 - **Stage 3**: WebSocket engine with `WsTransport` trait, `FakeTransport`, backoff+jitter, conflation, and anti-batch-poisoning isolation.
 - **Stage 4**: Full `pyxoms` async/conflated Python API + latency benchmarks.

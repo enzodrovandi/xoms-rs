@@ -13,3 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Local CI runner (`scripts/ci-local.sh`) and GitHub Actions workflow (`.github/workflows/ci.yml`).
 - ADR 0001 documenting MVP scope, crate separation, legal guardrails, and stack decisions.
 - AI-friendly integration layer (`AGENTS.md`, `llms.txt`, `examples/adapter_pattern.py`, and exportable `skills/xoms-integration/SKILL.md`).
+- Stage 1 domain and protocol core in `xoms-core`:
+  - Typed `XomsError` (`ConfigError`, `ProtocolError`) and injectable `Clock` (`SystemClock`, `FakeClock` over `jiff::Timestamp`).
+  - Guarded `XomsConfig` (`https`/`wss`, host-based `remarkets` mismatch guards, fail-closed `Environment`, redacted `Credentials` and `AuthToken`).
+  - Market domain types (`ParsedSymbol`, `BymaSettlementQuotes`, `ProductId`, `MdEntry`) preserving separate BYMA settlements (`CI`, `24hs`, `48hs`).
+  - Strict-order `SubscribeMarketData` (`smd`) serializer with `type` first, `symbol` before `marketId` (`"ROFX"`), and automatic standard/index splitting.
+  - Dual-format `MarketDataMessage` (`Md`) parser using exact `Decimal` (`RawValue`, zero `f64`), `IV` -> `last` fallback, multi-unit UTC timestamp parser, and `status: ERROR` missing-product extraction.
