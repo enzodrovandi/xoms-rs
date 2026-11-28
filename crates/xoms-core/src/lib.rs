@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Core domain, protocol, and transport primitives for `xoms-rs`.
+//! Core domain, protocol, and transport primitives for `xoms-core` / `xoms-rs`.
 //!
 //! This crate is an independent, unofficial client compatible with Primary API /
 //! xOMS market data endpoints. It is unaffiliated with Primary S.A., A3 Mercados
@@ -7,6 +7,10 @@
 //!
 //! MVP scope (`0.1.x`) is strictly **Market Data only**; order routing is
 //! intentionally disabled.
+
+pub mod clock;
+pub mod config;
+pub mod error;
 
 /// Indicates whether order-routing endpoints are enabled in this build.
 pub const ORDER_ROUTING_ENABLED: bool = false;

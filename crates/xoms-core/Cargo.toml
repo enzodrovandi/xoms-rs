@@ -7,5 +7,11 @@ repository.workspace = true
 description = "Unofficial, high-reliability Rust market data client core for Primary API / xOMS endpoints."
 publish = false
 
+[dependencies]
+jiff = { workspace = true }
+secrecy = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+
 [lints]
 workspace = true
