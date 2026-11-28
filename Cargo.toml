@@ -20,6 +20,7 @@ all = "deny"
 
 [workspace.dependencies]
 jiff = { version = "1.0", default-features = false, features = ["std", "serde"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 pyo3 = { version = "0.30" }
 rust_decimal = { version = "1.43", default-features = false, features = ["std", "serde-str"] }
 secrecy = "0.10"
