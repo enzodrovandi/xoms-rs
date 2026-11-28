@@ -2,14 +2,14 @@
 
 > Unofficial, independent Rust (`xoms-core`) + Python (`pyxoms`) Market Data client compatible with Primary API / xOMS endpoints. Unaffiliated with Primary S.A., A3 Mercados (Matba Rofex), or BYMA.
 
-## Current Release Status: v0.1.0-stage1 (Domain & Protocol Core)
+## Current Release Status: v0.1.0-stage2 (Async REST Client)
 
-Stage 1 (`xoms-core` domain & protocol) is implemented; `pyxoms` currently exposes Stage 0 primitives only. Stages 2–4 listed below are planned and NOT implemented yet — never generate imports for unimplemented symbols without checking the current crate/stubs first.
+Stages 1–2 (`xoms-core` domain, protocol, and async REST client over `rustls`) are implemented; `pyxoms` currently exposes Stage 0 primitives only. Stages 3–4 listed below are planned and NOT implemented yet — never generate imports for unimplemented symbols without checking the current crate/stubs first.
 
 ### Implemented Public Surface (Current)
 - Rust crate `xoms_core` (`crates/xoms-core/src/`):
   - `ORDER_ROUTING_ENABLED: bool` (`false`), `core_version() -> &'static str`
-  - `error::{XomsError, ConfigError, ProtocolError}`
+  - `error::{XomsError, ConfigError, ProtocolError, AuthError, RestError}`
   - `clock::{Clock, SystemClock, FakeClock}` (UTC `jiff::Timestamp` + monotonic `Duration`)
   - `config::{Environment, Credentials, AuthToken, XomsConfig}` (`https`/`wss`, URL host `remarkets` guards, redacted `SecretString`, `from_lookup`, `from_env`)
   - `types::{DEFAULT_MARKET_ID, MarketId, Settlement, InstrumentKind, ParsedSymbol, BymaSettlementQuotes, ProductId, QuoteLevel, TradePrint, MdEntry, STANDARD_MD_ENTRIES, INDEX_MD_ENTRIES, is_index_symbol}`
@@ -17,13 +17,16 @@ Stage 1 (`xoms-core` domain & protocol) is implemented; `pyxoms` currently expos
   - `protocol::md::MarketDataMessage` (dual `Md` parser for object format and legacy `entries[]`, exact `Decimal`, `IV` -> `last` fallback)
   - `protocol::timestamp::{parse_timestamp_raw, parse_timestamp_str, parse_epoch_i128}`
   - `protocol::error_frame::{InboundFrame, ProtocolErrorFrame, parse_inbound_frame, parse_missing_product}`
+  - `rest::transport::{HttpMethod, HttpRequest, HttpResponse, HttpTransport, HttpTransportError, ReqwestTransport, build_endpoint_url}` (`rustls` + HTTPS-only, redacted headers/bodies)
+  - `rest::auth::{AuthManager, TokenCache, AUTH_TOKEN_PATH, DEFAULT_TOKEN_TTL}` (`/auth/getToken`, 50m monotonic TTL, single-flight mutex)
+  - `rest::catalog::{Instrument, InstrumentCatalog, INSTRUMENTS_ALL_PATH, INSTRUMENTS_DETAILS_PATH}` (exact `Decimal` fields, BYMA settlement separation)
+  - `rest::client::{RestClient, RetryPolicy, Sleeper, TokioSleeper, FakeSleeper}` (401 single refresh, 429/5xx bounded retries)
 - Python package `pyxoms` (`python/pyxoms/__init__.py`, `python/pyxoms/_pyxoms.pyi`):
   - `pyxoms.__version__: str`
   - `pyxoms.core_version() -> str`
   - `pyxoms.order_routing_enabled() -> bool`
 
-### Planned Surface (Stages 2–4 Roadmap)
-- Stage 2: Async REST auth (`/auth/getToken`, 50m TTL) and instrument catalog over `rustls`.
+### Planned Surface (Stages 3–4 Roadmap)
 - Stage 3: Async WebSocket engine (`WsTransport` trait, `FakeTransport`, backoff+jitter, conflation, anti-batch-poisoning symbol pruning).
 - Stage 4: Conflated Python async/snapshot API releasing the GIL + latency benchmarks.
 

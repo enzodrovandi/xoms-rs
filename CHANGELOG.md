@@ -19,3 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Market domain types (`ParsedSymbol`, `BymaSettlementQuotes`, `ProductId`, `MdEntry`) preserving separate BYMA settlements (`CI`, `24hs`, `48hs`).
   - Strict-order `SubscribeMarketData` (`smd`) serializer with `type` first, `symbol` before `marketId` (`"ROFX"`), and automatic standard/index splitting.
   - Dual-format `MarketDataMessage` (`Md`) parser using exact `Decimal` (`RawValue`, zero `f64`), `IV` -> `last` fallback, multi-unit UTC timestamp parser, and `status: ERROR` missing-product extraction.
+- Stage 2 async REST client in `xoms-core`:
+  - `HttpTransport` abstraction + `ReqwestTransport` (`rustls`, HTTPS-only, no redirects) with redacted `HttpRequest`/`HttpResponse` `Debug` output and typed `AuthError`/`RestError`.
+  - `AuthManager` and `TokenCache` (`/auth/getToken`, 50-minute monotonic TTL via `Clock`, single-flight refresh, stale-401 protection).
+  - `InstrumentCatalog` parser supporting `/rest/instruments/{all,details}` formats with exact `Decimal` fields, UTC maturity dates, and non-collapsed BYMA settlements.
+  - `RestClient` with injectable `Sleeper`/`FakeSleeper`, single `401` refresh retry, bounded `429`/`5xx` backoff, and `/all` -> `/details` fallback.

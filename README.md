@@ -34,7 +34,7 @@ uv run python examples/adapter_pattern.py
 
 | Component | Role | Stack |
 |---|---|---|
-| `crates/xoms-core` | Pure Rust domain types, config guards, protocol codecs, and transport traits | Rust (`rustls` planned, `#![forbid(unsafe_code)]`) |
+| `crates/xoms-core` | Pure Rust domain types, config guards, protocol codecs, and transport traits | Rust (`rustls`, `#![forbid(unsafe_code)]`) |
 | `crates/pyxoms` | Thin PyO3 ABI3 (`>=3.12`) FFI layer releasing the GIL | Rust (`pyo3`) + `maturin` |
 | `python/pyxoms` | Typed Python package with PEP 561 `.pyi` stubs | Python >= 3.12 |
 
@@ -44,7 +44,7 @@ See [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) for the rationale behind th
 
 - **Stage 0 (Done)**: OSS governance, dual license, `cargo-deny`, CI parity (`scripts/ci-local.sh`), workspace skeleton, and AI integration layer.
 - **Stage 1 (Done)**: Domain & protocol (`config` environment guards, `SecretString`, `Clock`, `BymaSettlementQuotes`, strict `smd` field ordering, dual `Md` parser with `rust_decimal` and `jiff::Timestamp`, and `status: ERROR` missing-product parser).
-- **Stage 2**: Async REST client (`auth` token lifecycle & instrument `catalog` over `rustls`).
+- **Stage 2 (Done)**: Async REST client (`auth` `/auth/getToken` with 50m monotonic TTL, `ReqwestTransport` over `rustls`, `InstrumentCatalog`, and `RestClient` with 401 refresh and bounded retries).
 - **Stage 3**: WebSocket engine with `WsTransport` trait, `FakeTransport`, backoff+jitter, conflation, and anti-batch-poisoning isolation.
 - **Stage 4**: Full `pyxoms` async/conflated Python API + latency benchmarks.
 
