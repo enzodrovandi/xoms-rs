@@ -38,5 +38,6 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pyt
 
 - `.agents/rules/architecture-and-rust.md`: Precision, `Clock`, `SecretString`, `serde` ordering, and PyO3 boundaries.
 - `.agents/rules/oss-workflow.md`: Commit hygiene, synthetic data rule, and CI verification gate.
+- `docs/adr/0002-testing-and-qa-strategy.md`: Per-stage testing & QA matrix (`proptest`, Sans-I/O simulation, fuzzing, benchmarks).
 - `.agents/skills/primary-protocol-quirks/SKILL.md`: Primary/xOMS JSON ordering, dual `Md` parsing, and batch poisoning rules.
 - `skills/xoms-integration/SKILL.md`: Exportable integration contract for external consumer repositories.

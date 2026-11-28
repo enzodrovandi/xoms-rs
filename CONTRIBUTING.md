@@ -25,6 +25,8 @@ uv run pytest -q
 ./scripts/ci-local.sh
 ```
 
+See [ADR 0002](docs/adr/0002-testing-and-qa-strategy.md) for the per-stage testing and QA expectations (`proptest`, offline mocks, Sans-I/O simulation, `cargo-fuzz`, and benchmarks).
+
 ## Non-Negotiable Rules
 
 ### 1. Strict Synthetic Data Policy (Legal & Security)
