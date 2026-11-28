@@ -18,6 +18,7 @@ Load this skill before implementing or modifying Primary/xOMS authentication, ca
 - Never collapse BYMA settlements (`CI`, `24hs`, `48hs`) into one book; preserve missing settlements as `None`.
 - Never use `f64` for prices, sizes, or index values; parse into `Decimal`.
 - Never log `X-Password`, `X-Auth-Token`, response headers, or auth error bodies.
+- Disable HTTP redirects on authenticated REST clients and preserve base URL path prefixes when joining REST paths (avoid `Url::join("/...")` stripping prefixes like `/v1`).
 
 ## Decision Gates
 
@@ -28,6 +29,9 @@ Load this skill before implementing or modifying Primary/xOMS authentication, ca
 | `status: ERROR` missing product | Parse `<SYM>:<MKT>`, remove symbol from active batch, and resend remaining symbols without dropping the WS connection. |
 | `timestamp` field type | Parse ISO-8601 strings and numeric epochs in seconds, ms, us, or ns into UTC. |
 | Environment vs URL mismatch | Abort `REMARKET` when URLs lack `remarkets`; abort broker live profiles when URLs contain `remarkets`. |
+| `REST /auth/getToken` refresh | Cache `X-Auth-Token` for 50m on monotonic `Clock` behind an async mutex (single-flight); on `401` use `invalidate_if_matches` so stale `401`s never wipe a freshly rotated token. |
+| `REST catalog` (`/all`, `/details`) | Accept top-level arrays or `instruments`/`data`/`securities` envelopes; reject `status: "ERROR"`; skip `null`/blank entries; decode numeric fields via `RawValue` -> `Decimal` (treating `""` as `None`); keep `Instrument.parsed: Option<ParsedSymbol>` so non-standard `MERV` rows (e.g. `1D` cauciones) do not fail the catalog. |
+| `REST 429 / 5xx` retries | Use bounded retries with an injectable `Sleeper` (`FakeSleeper` advancing `FakeClock` in tests) and re-check `AuthManager::get_token()` before each retry in case the 50m TTL expired during backoff. |
 
 ## Execution Steps
 
@@ -45,4 +49,5 @@ Report:
 ## References
 
 - `docs/adr/0001-mvp-scope-and-stack.md` — MVP boundaries and core stack decisions.
+- `docs/adr/0002-testing-and-qa-strategy.md` — per-stage QA matrix (`proptest`, Sans-I/O simulation, fuzzing, benchmarks).
 - `AGENTS.md` — repository rules and verification commands.
