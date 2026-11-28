@@ -1,0 +1,38 @@
+name: Bug Report
+description: Report a reproducible bug in xoms-core or pyxoms (synthetic payloads only).
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **IMPORTANT**: Do NOT paste real credentials, auth tokens, account numbers, or live exchange market data / catalogs. Use anonymized synthetic payloads only.
+  - type: input
+    id: version
+    attributes:
+      label: Crate / Package Version
+      description: Output of `pyxoms.core_version()` or Cargo crate version, plus OS and Python version.
+      placeholder: "xoms-core 0.1.0 / Python 3.12 / Linux x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Synthetic Reproduction
+      description: Steps or sanitized JSON payload to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+      description: What happened vs what you expected.
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety & Data Compliance
+      options:
+        - label: I confirm this report contains NO real market data, catalogs, credentials, or tokens.
+          required: true

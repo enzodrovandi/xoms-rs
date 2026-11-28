@@ -1,0 +1,36 @@
+# xoms-rs / pyxoms — LLM Integration Context
+
+> Unofficial, independent Rust (`xoms-core`) + Python (`pyxoms`) Market Data client compatible with Primary API / xOMS endpoints. Unaffiliated with Primary S.A., A3 Mercados (Matba Rofex), or BYMA.
+
+## Current Release Status: v0.1.0-stage0 (Workspace & Governance Bootstrap)
+
+Only Stage 0 primitives exist today. Stages 1–4 listed below are planned and NOT implemented yet — never generate imports for unimplemented symbols without checking the current crate/stubs first.
+
+### Implemented Public Surface (Current)
+- Rust crate `xoms_core` (`crates/xoms-core/src/lib.rs`):
+  - `pub const ORDER_ROUTING_ENABLED: bool = false;`
+  - `pub fn core_version() -> &'static str`
+- Python package `pyxoms` (`python/pyxoms/__init__.py`, `python/pyxoms/_pyxoms.pyi`):
+  - `pyxoms.__version__: str`
+  - `pyxoms.core_version() -> str`
+  - `pyxoms.order_routing_enabled() -> bool`
+
+### Planned Surface (Stages 1–4 Roadmap)
+- Stage 1: `config` (environment URL guards, `SecretString` credentials), `smd` strict-order serializer, dual `Md` parser (`Decimal` only, no `f64`).
+- Stage 2: Async REST auth (`/auth/getToken`, 50m TTL) and instrument catalog over `rustls`.
+- Stage 3: Async WebSocket engine (`WsTransport` trait, `FakeTransport`, backoff+jitter, conflation, anti-batch-poisoning symbol pruning).
+- Stage 4: Conflated Python async/snapshot API releasing the GIL + latency benchmarks.
+
+## Non-Negotiable Invariants
+1. **Market Data only (`0.1.x`)**: No order submission, cancellation, replacement, or execution reports.
+2. **Adapter boundary**: Wrap `pyxoms` / `xoms_core` behind a host-owned `Protocol` or trait (see `examples/adapter_pattern.py` and `skills/xoms-integration/SKILL.md`).
+3. **Financial precision**: Always use `Decimal` for prices and sizes; never `f64`.
+4. **No live data or secrets in code/tests**: Use synthetic fixtures only; credentials come exclusively from runtime env vars or `.env` outside git.
+5. **Deterministic Primary wire rules**: `smd` requires `type` first and `symbol` before `marketId` (`"ROFX"` even for BYMA); never collapse BYMA settlement periods (`CI`, `24hs`, `48hs`).
+
+## Verification Commands
+```bash
+cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo deny check
+uv sync --extra dev && uv run ruff check . && uv run mypy && uv run pytest -q && uv run python examples/adapter_pattern.py
+./scripts/ci-local.sh
+```

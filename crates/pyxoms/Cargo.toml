@@ -1,0 +1,21 @@
+[package]
+name = "pyxoms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Python bindings (PyO3/ABI3) for xoms-core market data client."
+publish = false
+
+[lib]
+name = "_pyxoms"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+pyo3 = { workspace = true, features = ["abi3-py312", "extension-module"] }
+xoms-core = { path = "../xoms-core", version = "0.1.0" }
+
+[lints]
+workspace = true

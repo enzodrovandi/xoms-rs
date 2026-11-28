@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xoms-core",
+    "crates/pyxoms",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/enzodrovandi/xoms-rs"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "deny"
+
+[workspace.dependencies]
+pyo3 = { version = "0.30" }

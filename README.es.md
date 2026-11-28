@@ -1,0 +1,61 @@
+# xoms-rs
+
+Cliente open source no oficial de datos de mercado (*Market Data*) compatible con endpoints de Primary API / xOMS, construido con un núcleo puro en Rust (`xoms-core`) y bindings ABI3 para Python (`pyxoms`).
+
+> [!IMPORTANT]
+> **Aviso Legal y de No Afiliación**: `xoms-rs` y `pyxoms` son proyectos independientes de código abierto **sin afiliación, respaldo ni patrocinio** de Primary S.A., A3 Mercados (Matba Rofex) ni BYMA.
+>
+> - **Solo Market Data (`0.1.x`)**: El envío y ruteo de órdenes está omitido intencionalmente en el MVP.
+> - **Credenciales propias**: Cada usuario es responsable de cumplir con los términos de su broker/ALyC, las licencias de datos de los mercados y los requisitos de homologación de Primary.
+> - **Sin datos reales de mercado**: Está estrictamente prohibido incluir o pegar cotizaciones reales, catálogos, tokens o números de cuenta en el repositorio.
+
+## Inicio rápido
+
+Requisitos previos: Rust stable (`rustfmt`, `clippy`), `cargo-deny` y `uv` (Python >= 3.12).
+
+```bash
+# 1. Verificar el workspace de Rust
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo deny check
+
+# 2. Compilar la extensión de Python y ejecutar validaciones
+uv sync --extra dev
+uv run ruff check . && uv run ruff format --check .
+uv run mypy
+uv run pytest -q
+uv run python examples/adapter_pattern.py
+
+# 3. Replicar CI localmente (Rust + Python 3.12 y 3.14 sobre HEAD)
+./scripts/ci-local.sh
+```
+
+## Arquitectura
+
+| Componente | Responsabilidad | Tecnología |
+|---|---|---|
+| `crates/xoms-core` | Tipos de dominio, guardas de entorno, protocolo y transporte en Rust puro | Rust (`#![forbid(unsafe_code)]`) |
+| `crates/pyxoms` | Capa FFI delgada en PyO3 ABI3 (`>=3.12`) liberando el GIL | Rust (`pyo3`) + `maturin` |
+| `python/pyxoms` | Paquete Python tipado con stubs PEP 561 (`.pyi`) | Python >= 3.12 |
+
+Consultar [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) para el detalle técnico de las decisiones de diseño.
+
+## Hoja de ruta (MVP)
+
+- **Etapa 0 (Actual)**: Base OSS, doble licencia, `cargo-deny`, CI local/remota, esqueleto del workspace y capa AI-friendly.
+- **Etapa 1**: Dominio y protocolo (`config` con guardas, secretos redactados, orden estricto `smd` y parser dual `Md` con `rust_decimal`).
+- **Etapa 2**: Cliente REST asíncrono (`auth` con TTL y `catalog` sobre `rustls`).
+- **Etapa 3**: Motor WebSocket con trait `WsTransport`, `FakeTransport`, reconexión con jitter, conflación y aislamiento ante *batch poisoning*.
+- **Etapa 4**: API completa en `pyxoms` y benchmarks de latencia.
+
+## Integración asistida por IA
+
+- [llms.txt](llms.txt): resumen estructurado del contrato público e invariantes.
+- [skills/xoms-integration/SKILL.md](skills/xoms-integration/SKILL.md): skill exportable para otros repositorios.
+- [examples/adapter_pattern.py](examples/adapter_pattern.py): patrón adaptador para desacoplar la aplicación consumidora.
+
+## Licencia
+
+Doble licencia **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+
+*English documentation: [README.md](README.md).*

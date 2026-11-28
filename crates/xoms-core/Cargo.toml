@@ -1,0 +1,11 @@
+[package]
+name = "xoms-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unofficial, high-reliability Rust market data client core for Primary API / xOMS endpoints."
+publish = false
+
+[lints]
+workspace = true

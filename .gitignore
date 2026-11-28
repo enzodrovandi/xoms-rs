@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+
+# Python environments & caches
+/.venv/
+/dist/
+*.whl
+/.pytest_cache/
+/.ruff_cache/
+/.mypy_cache/
+__pycache__/
+*.py[cod]
+*.so
+
+# Local credentials & runtime data (NEVER commit secrets or real market data)
+.env
+.env.*
+!.env.example
+/data/
+*.parquet
+*.sqlite
+*.sqlite3
+*.log
+
+# Local assistant/tool metadata
+/.engram/
+/.codegraph/
