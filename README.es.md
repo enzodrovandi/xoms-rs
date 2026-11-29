@@ -26,7 +26,11 @@ uv run mypy
 uv run pytest -q
 uv run python examples/adapter_pattern.py
 
-# 3. Replicar CI localmente (Rust + Python 3.12 y 3.14 sobre HEAD)
+# 3. Ejecutar benchmarks sintéticos offline
+cargo bench -p xoms-core --bench market_data_bench -- --warm-up-time 0.2 --measurement-time 0.5
+uv run python benchmarks/bench_pyxoms.py
+
+# 4. Replicar CI localmente (Rust + Python 3.12 y 3.14 sobre HEAD)
 ./scripts/ci-local.sh
 ```
 
@@ -46,7 +50,7 @@ Consultar [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) para el detalle técn
 - **Etapa 1 (Completada)**: Dominio y protocolo (`config` con guardas, secretos redactados, `Clock`, `BymaSettlementQuotes`, orden estricto `smd`, parser dual `Md` con `rust_decimal` y `jiff::Timestamp`, y parser de errores `status: ERROR`).
 - **Etapa 2 (Completada)**: Cliente REST asíncrono (`auth` `/auth/getToken` con TTL monotónico de 50m, `ReqwestTransport` sobre `rustls`, `InstrumentCatalog` y `RestClient` con refresh ante `401` y reintentos acotados).
 - **Etapa 3 (Completada)**: Motor WebSocket Sans-I/O (`WsEngine` / `WsClient`), `WsTransport` + `TungsteniteTransport` (`rustls`) / `FakeWsTransport`, reconexión exponencial con jitter sin `f64`, módulo de cauciones (`caucion`), `Conflator` con estado por campo y aislamiento ante *batch poisoning*.
-- **Etapa 4**: API completa en `pyxoms` y benchmarks de latencia.
+- **Etapa 4 (Completada)**: API completa en `pyxoms` ABI3 (`MarketDataClient`, `MarketDataStream` con actor Tokio en segundo plano, tipos inmutables con `Decimal`/`UTC`, puente `asyncio` perezoso seguro ante cancelación) + benchmarks de latencia y throughput en Rust (`criterion`) y Python.
 
 ## Integración asistida por IA
 

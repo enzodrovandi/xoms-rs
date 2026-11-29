@@ -14,6 +14,6 @@ trigger: always_on
 - Convert `jiff::Timestamp` to UTC dates via `jiff::tz::Offset::UTC.to_datetime(ts).date()` (no TZDB dependency), and ship each stage with its `docs/adr/0002-testing-and-qa-strategy.md` QA layer (`proptest` with `failure_persistence: None`, Sans-I/O deterministic simulation for stateful engines).
 
 ## Bindings (`crates/pyxoms` & `python/pyxoms`)
-- Keep FFI boundaries coarse and conflated; release the Python GIL during blocking/async work and never emit raw un-conflated tick callbacks on hot paths unless explicitly requested.
-- Expose immutable (`#[pyclass(frozen)]`) value objects to Python.
+- Keep FFI boundaries coarse and conflated; release the Python GIL during blocking/async work (`Python::detach` / background Tokio actor with `Python::attach` only on result delivery) and never emit raw un-conflated tick callbacks on hot paths unless explicitly requested.
+- Expose immutable (`#[pyclass(frozen)]`) value objects to Python; convert `jiff::Timestamp`/`jiff::civil::Date` via stdlib `datetime` constructors cached in `PyOnceLock` (ABI3-safe, zero `PyDateTime_CAPI` or TZDB dependency) and resolve lazy `asyncio` futures on the event-loop thread via `call_soon_threadsafe` checking `not future.done()` to prevent `InvalidStateError` on `Task.cancel()`.
 - Keep `python/pyxoms/_pyxoms.pyi` and `python/pyxoms/__init__.py` strictly synchronized with `crates/pyxoms/src/lib.rs`, passing `mypy --strict`.

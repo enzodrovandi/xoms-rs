@@ -49,9 +49,9 @@ Each milestone requires its corresponding QA layer before merging into `main`:
    - **Stateful `proptest` / deterministic simulation testing**: Drive the real Rust state machine with `FakeTransport` and `FakeClock` across seeded random sequences of `Connect`, `Disconnect`, mid-batch failures, `Product ... don't exist` poisoning errors, token expiration during reconnect, and conflation bursts—asserting global invariants directly against the implementation.
    - **Rationale vs. TLA+ in CI**: Deterministic simulation over a Sans-I/O Rust core explores thousands of failure interleavings with reproducible seeds directly on production code without the *spec drift* cost of maintaining a separate TLA+ / TLC CI pipeline. A short TLA+ design sketch in `docs/` remains optional prior to Stage 3 if needed to explore protocol invariants on paper, and `loom`/`shuttle` may be added selectively if complex shared-state concurrency is introduced.
 
-4. **Stage 4 — `pyxoms` ABI3 Async/Conflated API & Benchmarks**
-   - **Python FFI tests (`pytest` across Python 3.12 & 3.14)**: Verify GIL release during blocking/async work, conflator backpressure, `asyncio` task cancellation safety, immutable (`frozen`) value objects, and strict `.pyi` stub parity (`mypy --strict`).
-   - **Benchmarks**: `criterion` micro-benchmarks in `xoms-core` (parsing and conflation hot paths) plus Python p99 latency/throughput regression measurements in `pyxoms`.
+4. **Stage 4 — `pyxoms` ABI3 Async/Conflated API & Benchmarks (Done)**
+   - **Python FFI tests (`pytest` across Python 3.12 & 3.14)**: Verify GIL release during blocking/async work (`SyntheticGate` and `Conflator.ingest_json_batch`), conflator backpressure, `asyncio.Task.cancel()` safety, immutable (`frozen`) `Decimal`/`UTC` value objects, anti-batch-poisoning propagation, and strict `.pyi` stub parity (`mypy --strict`) in `tests/test_smoke.py`, `tests/test_types_and_config.py`, and `tests/test_async_client_and_stream.py`.
+   - **Benchmarks**: `criterion` micro-benchmarks in `crates/xoms-core/benches/market_data_bench.rs` (parsing, `smd` building, catalog decoding, and conflation hot paths) plus Python p99 latency/throughput measurements in `benchmarks/bench_pyxoms.py`.
 
 ### 4. Pre-`v0.1.0` & Opt-In Out-of-CI Gates
 
