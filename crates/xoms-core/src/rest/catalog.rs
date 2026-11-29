@@ -8,6 +8,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::caucion::{CaucionCurrency, CaucionCurve};
 use crate::error::ProtocolError;
 use crate::protocol::decimal::parse_optional_decimal_raw;
 use crate::protocol::timestamp::{parse_epoch_i128, parse_timestamp_str};
@@ -215,6 +216,20 @@ impl InstrumentCatalog {
             }
         }
         quotes
+    }
+
+    /// Collects all listed BYMA caucion tenors for `currency` ordered from shortest to longest.
+    #[must_use]
+    pub fn caucion_curve(&self, currency: CaucionCurrency) -> CaucionCurve<&Instrument> {
+        let mut curve = CaucionCurve::new(currency);
+        for inst in &self.instruments {
+            if let Some(caucion) = inst.parsed.as_ref().and_then(ParsedSymbol::caucion) {
+                if caucion.currency == currency {
+                    curve.insert(caucion.term, inst);
+                }
+            }
+        }
+        curve
     }
 
     /// Returns instruments matching `segment` case-insensitively.
@@ -589,5 +604,33 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parses_byma_caucion_curve_and_keeps_exotic_merv_unparsed() {
+        let payload = r#"[
+            {"instrumentId": {"symbol": "MERV - XMEV - PESOS - 7D", "marketId": "ROFX"}},
+            {"instrumentId": {"symbol": "MERV - XMEV - PESOS - 1D", "marketId": "ROFX"}},
+            {"instrumentId": {"symbol": "MERV - XMEV - DOLAR - 14D", "marketId": "ROFX"}},
+            {"instrumentId": {"symbol": "MERV - XMEV - SYNPESOS - 1D", "marketId": "ROFX"}}
+        ]"#;
+        let catalog = InstrumentCatalog::parse_json_str(payload).unwrap();
+
+        let ars_curve = catalog.caucion_curve(CaucionCurrency::Pesos);
+        assert_eq!(ars_curve.len(), 2);
+        assert_eq!(
+            ars_curve.iter().map(|(t, _)| t.days()).collect::<Vec<_>>(),
+            vec![1, 7]
+        );
+
+        let usd_curve = catalog.caucion_curve(CaucionCurrency::Dolar);
+        assert_eq!(usd_curve.len(), 1);
+        assert_eq!(usd_curve.shortest().unwrap().0.days(), 14);
+
+        assert!(catalog
+            .get("MERV - XMEV - SYNPESOS - 1D")
+            .unwrap()
+            .parsed
+            .is_none());
     }
 }

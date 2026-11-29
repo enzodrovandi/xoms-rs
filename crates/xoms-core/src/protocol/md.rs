@@ -7,6 +7,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::caucion::CaucionSymbol;
 use crate::error::ProtocolError;
 use crate::protocol::decimal::{is_raw_null, parse_decimal_raw, parse_optional_decimal_raw};
 use crate::protocol::timestamp::parse_timestamp_raw;
@@ -19,12 +20,16 @@ use crate::types::{
 pub struct MarketDataMessage {
     /// Wire instrument identifier.
     pub instrument: ProductId,
-    /// Parsed symbol classification (including BYMA settlement if applicable).
-    pub parsed_symbol: ParsedSymbol,
+    /// Optional parsed symbol classification (non-standard wire symbols remain `None`).
+    pub parsed_symbol: Option<ParsedSymbol>,
     /// UTC timestamp decoded from the frame.
     pub timestamp: Timestamp,
+    /// Whether `BI` was explicitly present and non-null in this frame (distinguishes omitted from `[]`).
+    pub has_bids: bool,
     /// Bid book levels (`BI`).
     pub bids: Vec<QuoteLevel>,
+    /// Whether `OF` was explicitly present and non-null in this frame (distinguishes omitted from `[]`).
+    pub has_offers: bool,
     /// Offer book levels (`OF`).
     pub offers: Vec<QuoteLevel>,
     /// Last trade (`LA`), falling back to `IV` when `LA` is absent.
@@ -87,18 +92,20 @@ impl MarketDataMessage {
         let raw_symbol = raw_inst
             .symbol
             .ok_or(ProtocolError::MissingField("instrumentId.symbol"))?;
-        let parsed_symbol = ParsedSymbol::parse(&raw_symbol)?;
         let market_id = raw_inst
             .market_id
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_MARKET_ID.to_owned());
-        let instrument = ProductId::new(parsed_symbol.raw(), market_id)?;
+        let instrument = ProductId::new(raw_symbol, market_id)?;
+        let parsed_symbol = ParsedSymbol::parse(&instrument.symbol).ok();
 
         let mut msg = Self {
             instrument,
             parsed_symbol,
             timestamp,
+            has_bids: false,
             bids: Vec::new(),
+            has_offers: false,
             offers: Vec::new(),
             last: None,
             index_value: None,
@@ -141,10 +148,18 @@ impl MarketDataMessage {
         self.offers.first()
     }
 
-    /// Returns the BYMA settlement horizon if this message belongs to a BYMA instrument.
+    /// Returns the BYMA settlement horizon if this message belongs to a BYMA equity/bond instrument.
     #[must_use]
     pub fn settlement(&self) -> Option<Settlement> {
-        self.parsed_symbol.settlement()
+        self.parsed_symbol
+            .as_ref()
+            .and_then(ParsedSymbol::settlement)
+    }
+
+    /// Returns the parsed [`CaucionSymbol`] if this message belongs to a BYMA caucion contract.
+    #[must_use]
+    pub fn caucion(&self) -> Option<CaucionSymbol> {
+        self.parsed_symbol.as_ref().and_then(ParsedSymbol::caucion)
     }
 }
 
@@ -230,6 +245,8 @@ fn apply_object_fields(
     msg: &mut MarketDataMessage,
     obj: RawMarketDataObject,
 ) -> Result<(), ProtocolError> {
+    msg.has_bids = obj.bi.as_deref().is_some_and(|rv| !is_raw_null(rv));
+    msg.has_offers = obj.of.as_deref().is_some_and(|rv| !is_raw_null(rv));
     msg.bids = parse_book_levels("BI", obj.bi.as_deref())?;
     msg.offers = parse_book_levels("OF", obj.of.as_deref())?;
 
@@ -268,6 +285,7 @@ fn apply_legacy_entries(
 
         match kind {
             MdEntry::Bi => {
+                msg.has_bids = true;
                 if let Some(p_raw) = price_raw {
                     msg.bids.push(QuoteLevel {
                         price: parse_decimal_raw("BI.price", p_raw)?,
@@ -276,6 +294,7 @@ fn apply_legacy_entries(
                 }
             }
             MdEntry::Of => {
+                msg.has_offers = true;
                 if let Some(p_raw) = price_raw {
                     msg.offers.push(QuoteLevel {
                         price: parse_decimal_raw("OF.price", p_raw)?,
@@ -635,5 +654,52 @@ mod tests {
         assert_eq!(msg.bids.len(), 1);
         assert_eq!(msg.bids[0].price, Decimal::new(1005, 1));
         assert_eq!(msg.bids[0].size, Some(Decimal::new(2, 0)));
+    }
+
+    #[test]
+    fn tracks_has_bids_and_has_offers_for_omitted_null_and_empty_books() {
+        let omitted = r#"{
+            "type": "Md",
+            "timestamp": 1700000000,
+            "instrumentId": { "symbol": "SYNA", "marketId": "ROFX" },
+            "marketData": { "LA": { "price": 100.0 } }
+        }"#;
+        let msg_omitted = MarketDataMessage::from_json(omitted).unwrap();
+        assert!(!msg_omitted.has_bids);
+        assert!(!msg_omitted.has_offers);
+
+        let null_bi_empty_of = r#"{
+            "type": "Md",
+            "timestamp": 1700000001,
+            "instrumentId": { "symbol": "SYNA", "marketId": "ROFX" },
+            "marketData": { "BI": null, "OF": [] }
+        }"#;
+        let msg_mixed = MarketDataMessage::from_json(null_bi_empty_of).unwrap();
+        assert!(!msg_mixed.has_bids);
+        assert!(msg_mixed.has_offers);
+        assert!(msg_mixed.offers.is_empty());
+    }
+
+    #[test]
+    fn decodes_caucion_and_non_standard_merv_wire_symbols() {
+        let caucion_json = r#"{
+            "type": "Md",
+            "timestamp": 1700000000,
+            "instrumentId": { "symbol": "MERV - XMEV - PESOS - 1D", "marketId": "ROFX" },
+            "marketData": { "BI": [{ "price": 32.5, "size": 1000000 }] }
+        }"#;
+        let caucion = MarketDataMessage::from_json(caucion_json).unwrap();
+        assert_eq!(caucion.caucion().unwrap().term.days(), 1);
+        assert_eq!(caucion.settlement(), None);
+
+        let exotic_json = r#"{
+            "type": "Md",
+            "timestamp": 1700000000,
+            "instrumentId": { "symbol": "MERV - XMEV - SYNPESOS - 1D", "marketId": "ROFX" },
+            "marketData": { "LA": { "price": 33.0 } }
+        }"#;
+        let exotic = MarketDataMessage::from_json(exotic_json).unwrap();
+        assert_eq!(exotic.instrument.symbol, "MERV - XMEV - SYNPESOS - 1D");
+        assert!(exotic.parsed_symbol.is_none());
     }
 }

@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::caucion::{CaucionCurrency, CaucionSymbol, CaucionTerm};
 use crate::error::ProtocolError;
 
 /// Default market identifier expected by Primary API / xOMS, including BYMA symbols.
@@ -137,6 +138,8 @@ pub enum InstrumentKind {
         /// Settlement horizon (`CI`, `24hs`, or `48hs`).
         settlement: Settlement,
     },
+    /// BYMA caucion (securities repo / money-market) contract (`PESOS` / `DOLAR`, `1..=365` days).
+    BymaCaucion(CaucionSymbol),
     /// Spot or reference index (e.g. `DLR/SPOT` or `DOLAR/MTR`).
     Index,
     /// Standard futures, options, or generic ROFX instrument.
@@ -178,16 +181,25 @@ impl ParsedSymbol {
             if parts.len() != 4 || !parts[1].eq_ignore_ascii_case("XMEV") || parts[2].is_empty() {
                 return Err(ProtocolError::InvalidSymbol(raw.to_owned()));
             }
-            let settlement = parts[3]
-                .parse::<Settlement>()
-                .map_err(|_| ProtocolError::InvalidSymbol(raw.to_owned()))?;
-            return Ok(Self {
-                raw: trimmed.to_owned(),
-                kind: InstrumentKind::Byma {
-                    ticker: parts[2].to_owned(),
-                    settlement,
-                },
-            });
+            if let Ok(settlement) = parts[3].parse::<Settlement>() {
+                return Ok(Self {
+                    raw: trimmed.to_owned(),
+                    kind: InstrumentKind::Byma {
+                        ticker: parts[2].to_owned(),
+                        settlement,
+                    },
+                });
+            }
+            if let (Ok(currency), Ok(term)) = (
+                parts[2].parse::<CaucionCurrency>(),
+                parts[3].parse::<CaucionTerm>(),
+            ) {
+                return Ok(Self {
+                    raw: trimmed.to_owned(),
+                    kind: InstrumentKind::BymaCaucion(CaucionSymbol::new(currency, term)),
+                });
+            }
+            return Err(ProtocolError::InvalidSymbol(raw.to_owned()));
         }
 
         let kind = if is_index_symbol(trimmed) {
@@ -219,7 +231,9 @@ impl ParsedSymbol {
     pub fn settlement(&self) -> Option<Settlement> {
         match &self.kind {
             InstrumentKind::Byma { settlement, .. } => Some(*settlement),
-            InstrumentKind::Index | InstrumentKind::Standard => None,
+            InstrumentKind::BymaCaucion(_) | InstrumentKind::Index | InstrumentKind::Standard => {
+                None
+            }
         }
     }
 
@@ -228,7 +242,18 @@ impl ParsedSymbol {
     pub fn byma_ticker(&self) -> Option<&str> {
         match &self.kind {
             InstrumentKind::Byma { ticker, .. } => Some(ticker),
-            InstrumentKind::Index | InstrumentKind::Standard => None,
+            InstrumentKind::BymaCaucion(_) | InstrumentKind::Index | InstrumentKind::Standard => {
+                None
+            }
+        }
+    }
+
+    /// Returns the parsed [`CaucionSymbol`] when this symbol is a BYMA caucion contract.
+    #[must_use]
+    pub fn caucion(&self) -> Option<CaucionSymbol> {
+        match &self.kind {
+            InstrumentKind::BymaCaucion(sym) => Some(*sym),
+            InstrumentKind::Byma { .. } | InstrumentKind::Index | InstrumentKind::Standard => None,
         }
     }
 
@@ -489,6 +514,23 @@ mod tests {
 
         let invalid = ParsedSymbol::parse("MERV - XMEV - SYNA - 72hs").unwrap_err();
         assert!(matches!(invalid, ProtocolError::InvalidSymbol(_)));
+
+        let invalid_equity_tenor = ParsedSymbol::parse("MERV - XMEV - SYNA - 1D").unwrap_err();
+        assert!(matches!(
+            invalid_equity_tenor,
+            ProtocolError::InvalidSymbol(_)
+        ));
+
+        let caucion = ParsedSymbol::parse("MERV - XMEV - PESOS - 7D").unwrap();
+        assert_eq!(
+            caucion.caucion(),
+            Some(CaucionSymbol::new(
+                CaucionCurrency::Pesos,
+                CaucionTerm::new(7).unwrap()
+            ))
+        );
+        assert_eq!(caucion.settlement(), None);
+        assert_eq!(caucion.byma_ticker(), None);
     }
 
     #[test]
