@@ -5,6 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::mpsc::{self, error::TryRecvError};
+
 use crate::clock::{Clock, Sleeper, SystemClock, TokioSleeper};
 use crate::config::XomsConfig;
 use crate::conflation::{ConflatedQuote, Conflator};
@@ -18,6 +20,20 @@ use crate::ws::state::{
 use crate::ws::transport::{
     TungsteniteTransport, WsConnection, WsMessage, WsTransport, WsTransportError,
 };
+
+/// External control signal delivered to [`WsClient::next_event_with_control`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsControl {
+    /// Register or add products to the active subscription set.
+    Subscribe(Vec<ProductId>),
+    /// Gracefully shut down the WebSocket engine and close any open connection.
+    Shutdown,
+}
+
+enum ConnectedAction {
+    Message(Result<Option<WsMessage>, WsTransportError>),
+    TimerTick,
+}
 
 /// High-level async WebSocket Market Data client built on the Sans-I/O [`WsEngine`].
 pub struct WsClient {
@@ -180,11 +196,8 @@ impl WsClient {
     /// Returns [`WsError`] if the engine enters a terminal failure state.
     pub async fn next_event(&mut self) -> Result<Option<WsNotification>, WsError> {
         loop {
-            if let Some(notif) = self.pending_notifications.pop_front() {
-                return match notif {
-                    WsNotification::FatalError(err) => Err(err),
-                    other => Ok(Some(other)),
-                };
+            if let Some(notif) = self.pop_pending_notification() {
+                return notif;
             }
 
             match self.engine.state().clone() {
@@ -219,6 +232,131 @@ impl WsClient {
                 }
             }
         }
+    }
+
+    /// Cancel-safe variant of [`Self::next_event`] that races external [`WsControl`] commands
+    /// against socket I/O and timers without aborting in-flight authentication or handshakes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WsError`] if the engine enters a terminal failure state or an active
+    /// subscription dispatch fails fatally.
+    pub async fn next_event_with_control(
+        &mut self,
+        control_rx: &mut mpsc::Receiver<WsControl>,
+    ) -> Result<Option<WsNotification>, WsError> {
+        let mut control_closed = false;
+        loop {
+            if let Some(notif) = self.pop_pending_notification() {
+                return notif;
+            }
+
+            self.drain_control_queue(control_rx, &mut control_closed)
+                .await?;
+
+            if let Some(notif) = self.pop_pending_notification() {
+                return notif;
+            }
+
+            match self.engine.state().clone() {
+                WsState::Closed => return Ok(None),
+                WsState::Failed(WsFailureReason::AuthUnauthorized) => {
+                    return Err(WsError::Auth(AuthError::Unauthorized));
+                }
+                WsState::Failed(WsFailureReason::ReconnectExhausted { attempts }) => {
+                    return Err(WsError::ReconnectExhausted { attempts });
+                }
+                WsState::Disconnected => {
+                    let step = self
+                        .engine
+                        .handle_event(WsEvent::Start, self.clock.now_monotonic());
+                    self.process_step_output(step).await?;
+                }
+                WsState::BackoffWaiting { delay, .. } => {
+                    let wait = self.pending_reconnect.take().unwrap_or(delay);
+                    let wait_start = self.clock.now_monotonic();
+
+                    enum BackoffAction {
+                        Control(Option<WsControl>),
+                        Elapsed,
+                    }
+
+                    let action = tokio::select! {
+                        biased;
+                        cmd = control_rx.recv(), if !control_closed => BackoffAction::Control(cmd),
+                        () = self.sleeper.sleep(wait) => BackoffAction::Elapsed,
+                    };
+
+                    match action {
+                        BackoffAction::Control(Some(WsControl::Shutdown)) => {
+                            self.shutdown().await;
+                        }
+                        BackoffAction::Control(Some(WsControl::Subscribe(products))) => {
+                            let elapsed = self.clock.now_monotonic().saturating_sub(wait_start);
+                            self.pending_reconnect = Some(wait.saturating_sub(elapsed));
+                            self.subscribe_products(products).await?;
+                        }
+                        BackoffAction::Control(None) => {
+                            let elapsed = self.clock.now_monotonic().saturating_sub(wait_start);
+                            self.pending_reconnect = Some(wait.saturating_sub(elapsed));
+                            control_closed = true;
+                        }
+                        BackoffAction::Elapsed => {
+                            let step = self
+                                .engine
+                                .handle_event(WsEvent::BackoffElapsed, self.clock.now_monotonic());
+                            self.process_step_output(step).await?;
+                        }
+                    }
+                }
+                WsState::Authenticating | WsState::Connecting => {
+                    return Err(WsError::Config(
+                        "unexpected intermediate WebSocket state during next_event_with_control"
+                            .to_owned(),
+                    ));
+                }
+                WsState::Connected => {
+                    self.step_connected_with_control(control_rx, &mut control_closed)
+                        .await?;
+                }
+            }
+        }
+    }
+
+    fn pop_pending_notification(&mut self) -> Option<Result<Option<WsNotification>, WsError>> {
+        self.pending_notifications
+            .pop_front()
+            .map(|notif| match notif {
+                WsNotification::FatalError(err) => Err(err),
+                other => Ok(Some(other)),
+            })
+    }
+
+    async fn drain_control_queue(
+        &mut self,
+        control_rx: &mut mpsc::Receiver<WsControl>,
+        control_closed: &mut bool,
+    ) -> Result<(), WsError> {
+        if *control_closed {
+            return Ok(());
+        }
+        loop {
+            match control_rx.try_recv() {
+                Ok(WsControl::Shutdown) => {
+                    self.shutdown().await;
+                    break;
+                }
+                Ok(WsControl::Subscribe(products)) => {
+                    self.subscribe_products(products).await?;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    *control_closed = true;
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Gracefully shuts down the engine and closes any active WebSocket connection.
@@ -286,19 +424,8 @@ impl WsClient {
             .unwrap_or(self.engine.config().heartbeat_interval);
 
         let Some(conn) = self.connection.as_mut() else {
-            let step = self.engine.handle_event(
-                WsEvent::Disconnected {
-                    reason: WsTransportError::Closed,
-                },
-                self.clock.now_monotonic(),
-            );
-            return self.process_step_output(step).await;
+            return self.handle_missing_connection().await;
         };
-
-        enum ConnectedAction {
-            Message(Result<Option<WsMessage>, WsTransportError>),
-            TimerTick,
-        }
 
         let action = tokio::select! {
             biased;
@@ -306,6 +433,62 @@ impl WsClient {
             () = self.sleeper.sleep(next_tick_in) => ConnectedAction::TimerTick,
         };
 
+        self.handle_connected_action(action).await
+    }
+
+    async fn step_connected_with_control(
+        &mut self,
+        control_rx: &mut mpsc::Receiver<WsControl>,
+        control_closed: &mut bool,
+    ) -> Result<(), WsError> {
+        let next_tick_in = self
+            .engine
+            .next_timer_delay(self.clock.now_monotonic())
+            .unwrap_or(self.engine.config().heartbeat_interval);
+
+        let Some(conn) = self.connection.as_mut() else {
+            return self.handle_missing_connection().await;
+        };
+
+        enum ConnectedControlAction {
+            Control(Option<WsControl>),
+            Inner(ConnectedAction),
+        }
+
+        let action = tokio::select! {
+            biased;
+            cmd = control_rx.recv(), if !*control_closed => ConnectedControlAction::Control(cmd),
+            res = conn.next_message() => ConnectedControlAction::Inner(ConnectedAction::Message(res)),
+            () = self.sleeper.sleep(next_tick_in) => ConnectedControlAction::Inner(ConnectedAction::TimerTick),
+        };
+
+        match action {
+            ConnectedControlAction::Control(Some(WsControl::Shutdown)) => {
+                self.shutdown().await;
+                Ok(())
+            }
+            ConnectedControlAction::Control(Some(WsControl::Subscribe(products))) => {
+                self.subscribe_products(products).await
+            }
+            ConnectedControlAction::Control(None) => {
+                *control_closed = true;
+                Ok(())
+            }
+            ConnectedControlAction::Inner(inner) => self.handle_connected_action(inner).await,
+        }
+    }
+
+    async fn handle_missing_connection(&mut self) -> Result<(), WsError> {
+        let step = self.engine.handle_event(
+            WsEvent::Disconnected {
+                reason: WsTransportError::Closed,
+            },
+            self.clock.now_monotonic(),
+        );
+        self.process_step_output(step).await
+    }
+
+    async fn handle_connected_action(&mut self, action: ConnectedAction) -> Result<(), WsError> {
         let now = self.clock.now_monotonic();
         match action {
             ConnectedAction::TimerTick => {
@@ -781,5 +964,250 @@ mod tests {
         // First socket never queued stale remaining batches; second socket sent all 3 batches.
         assert!(ws_transport.sent_messages(0).unwrap().is_empty());
         assert_eq!(ws_transport.sent_messages(1).unwrap().len(), 3);
+    }
+
+    struct ChannelWsConn {
+        inbound_rx: mpsc::UnboundedReceiver<Result<Option<WsMessage>, WsTransportError>>,
+        sent: Arc<std::sync::Mutex<Vec<WsMessage>>>,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl WsConnection for ChannelWsConn {
+        fn send<'a>(&'a mut self, message: WsMessage) -> crate::ws::transport::WsFuture<'a, ()> {
+            self.sent.lock().unwrap().push(message);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn next_message<'a>(&'a mut self) -> crate::ws::transport::WsFuture<'a, Option<WsMessage>> {
+            Box::pin(async move {
+                match self.inbound_rx.recv().await {
+                    Some(res) => res,
+                    None => Ok(None),
+                }
+            })
+        }
+
+        fn close<'a>(&'a mut self) -> crate::ws::transport::WsFuture<'a, ()> {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct ChannelWsTransport {
+        outcomes: std::sync::Mutex<VecDeque<Result<ChannelWsConn, WsTransportError>>>,
+    }
+
+    impl WsTransport for ChannelWsTransport {
+        fn connect<'a>(
+            &'a self,
+            _url: url::Url,
+            _token: crate::config::AuthToken,
+        ) -> crate::ws::transport::WsFuture<'a, Box<dyn WsConnection>> {
+            let next = self
+                .outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("ChannelWsTransport ran out of outcomes");
+            Box::pin(async move { next.map(|c| Box::new(c) as Box<dyn WsConnection>) })
+        }
+    }
+
+    struct NotifySleeper {
+        gate: Arc<tokio::sync::Notify>,
+        recorded: std::sync::Mutex<Vec<Duration>>,
+    }
+
+    impl NotifySleeper {
+        fn new() -> Self {
+            Self {
+                gate: Arc::new(tokio::sync::Notify::new()),
+                recorded: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Sleeper for NotifySleeper {
+        fn sleep<'a>(&'a self, duration: Duration) -> crate::clock::SleepFuture<'a> {
+            self.recorded.lock().unwrap().push(duration);
+            let gate = self.gate.clone();
+            Box::pin(async move {
+                gate.notified().await;
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn control_subscribe_and_shutdown_wake_connected_session() {
+        let clock = fake_clock();
+        let sleeper = Arc::new(NotifySleeper::new());
+        let http = Arc::new(ScriptedAuthHttp::new(vec![Ok(HttpResponse::new(
+            200,
+            [("X-Auth-Token", "tok-ctrl-1")],
+            Vec::new(),
+        ))]));
+        let auth = Arc::new(AuthManager::new(synth_config(), http, clock.clone()));
+
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let conn = ChannelWsConn {
+            inbound_rx,
+            sent: sent.clone(),
+            closed: closed.clone(),
+        };
+        let ws_transport = Arc::new(ChannelWsTransport {
+            outcomes: std::sync::Mutex::new(VecDeque::from([Ok(conn)])),
+        });
+
+        let mut client = WsClient::with_components(
+            synth_config(),
+            WsConfig::default(),
+            auth,
+            ws_transport,
+            clock,
+            sleeper,
+        )
+        .unwrap();
+        client.subscribe_symbols(["SYNA"]).await.unwrap();
+
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+
+        assert!(matches!(
+            client
+                .next_event_with_control(&mut control_rx)
+                .await
+                .unwrap(),
+            Some(WsNotification::Connected)
+        ));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(async move {
+            let first = client.next_event_with_control(&mut control_rx).await;
+            let _ = ready_tx.send(());
+            let second = client.next_event_with_control(&mut control_rx).await;
+            let third = client.next_event_with_control(&mut control_rx).await;
+            (first, second, third)
+        });
+
+        // Wait a scheduler turn so driver parks inside step_connected_with_control.
+        tokio::task::yield_now().await;
+
+        control_tx
+            .send(WsControl::Subscribe(vec![ProductId::rofx("SYNB").unwrap()]))
+            .await
+            .unwrap();
+        inbound_tx
+            .send(Ok(Some(WsMessage::Text(
+                r#"{"type":"Md","timestamp":1700000000,"instrumentId":{"symbol":"SYNB","marketId":"ROFX"},"marketData":{"LA":{"price":120.0}}}"#.to_owned(),
+            ))))
+            .unwrap();
+        ready_rx.await.unwrap();
+
+        control_tx.send(WsControl::Shutdown).await.unwrap();
+        let (first, second, third) = driver.await.unwrap();
+
+        assert!(matches!(
+            first.unwrap(),
+            Some(WsNotification::MarketData(_))
+        ));
+        assert!(matches!(second.unwrap(), Some(WsNotification::Closed)));
+        assert_eq!(third.unwrap(), None);
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+
+        let sent_frames = sent.lock().unwrap();
+        assert_eq!(sent_frames.len(), 2);
+        match &sent_frames[1] {
+            WsMessage::Text(json) => assert!(json.contains("SYNB")),
+            other => panic!("expected smd text for SYNB, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn control_subscribe_during_backoff_registers_products_for_reconnect() {
+        let clock = fake_clock();
+        let sleeper = Arc::new(NotifySleeper::new());
+        let http = Arc::new(ScriptedAuthHttp::new(vec![Ok(HttpResponse::new(
+            200,
+            [("X-Auth-Token", "tok-ctrl-backoff")],
+            Vec::new(),
+        ))]));
+        let auth = Arc::new(AuthManager::new(synth_config(), http, clock.clone()));
+
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let sent_2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let closed_2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let ws_transport = Arc::new(ChannelWsTransport {
+            outcomes: std::sync::Mutex::new(VecDeque::from([
+                Err(WsTransportError::Connect),
+                Ok(ChannelWsConn {
+                    inbound_rx: rx2,
+                    sent: sent_2.clone(),
+                    closed: closed_2,
+                }),
+            ])),
+        });
+
+        let ws_cfg = WsConfig {
+            backoff: BackoffPolicy {
+                initial_delay: Duration::from_secs(10),
+                max_delay: Duration::from_secs(10),
+                jitter_ratio_pct: 0,
+                max_reconnect_attempts: Some(2),
+            },
+            ..WsConfig::default()
+        };
+
+        let mut client = WsClient::with_components(
+            synth_config(),
+            ws_cfg,
+            auth,
+            ws_transport,
+            clock,
+            sleeper.clone(),
+        )
+        .unwrap();
+        client.subscribe_symbols(["SYNA"]).await.unwrap();
+
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let gate = sleeper.gate.clone();
+
+        let driver = tokio::spawn(async move {
+            let ev1 = client.next_event_with_control(&mut control_rx).await;
+            let ev2 = client.next_event_with_control(&mut control_rx).await;
+            (ev1, ev2, client)
+        });
+
+        tokio::task::yield_now().await;
+        // Now parked inside BackoffWaiting. Send dynamic subscribe, then wake backoff timer.
+        control_tx
+            .send(WsControl::Subscribe(vec![ProductId::rofx("SYNB").unwrap()]))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(matches!(sent_2.lock().unwrap().as_slice(), []));
+        gate.notify_one();
+
+        tx2.send(Ok(Some(WsMessage::Text(
+            r#"{"type":"Md","timestamp":1700000001,"instrumentId":{"symbol":"SYNB","marketId":"ROFX"},"marketData":{"LA":{"price":99.0}}}"#.to_owned(),
+        ))))
+        .unwrap();
+
+        let (ev1, ev2, mut client) = driver.await.unwrap();
+        assert!(matches!(ev1.unwrap(), Some(WsNotification::Connected)));
+        assert!(matches!(ev2.unwrap(), Some(WsNotification::MarketData(_))));
+
+        client.shutdown().await;
+        let sent_frames = sent_2.lock().unwrap();
+        assert_eq!(sent_frames.len(), 1);
+        match &sent_frames[0] {
+            WsMessage::Text(json) => {
+                assert!(json.contains("SYNA"));
+                assert!(json.contains("SYNB"));
+            }
+            other => panic!("expected smd text, got {other:?}"),
+        }
     }
 }

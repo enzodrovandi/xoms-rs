@@ -5,7 +5,7 @@ pub mod config;
 pub mod state;
 pub mod transport;
 
-pub use client::WsClient;
+pub use client::{WsClient, WsControl};
 pub use config::{
     BackoffPolicy, DeterministicRng, WsConfig, DEFAULT_HEALTHY_SESSION_THRESHOLD,
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_IDLE_TIMEOUT, DEFAULT_INITIAL_BACKOFF,
