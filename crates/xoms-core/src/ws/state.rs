@@ -620,10 +620,15 @@ fn build_batches(products: &[ProductId], config: &WsConfig) -> Vec<ActiveBatch> 
         }
     }
 
+    let standard_entries = config
+        .subscription_entries
+        .clone()
+        .unwrap_or_else(|| STANDARD_MD_ENTRIES.to_vec());
+
     let mut batches = Vec::new();
     for chunk in standard.chunks(config.max_symbols_per_batch) {
         batches.push(ActiveBatch {
-            entries: STANDARD_MD_ENTRIES.to_vec(),
+            entries: standard_entries.clone(),
             products: chunk.to_vec(),
         });
     }
@@ -863,5 +868,40 @@ mod tests {
                 reason: WsTransportError::Receive
             }]
         );
+    }
+
+    #[test]
+    fn custom_subscription_entries_apply_to_standard_while_indices_keep_index_entries() {
+        let cfg = WsConfig {
+            subscription_entries: Some(vec![MdEntry::Bi, MdEntry::Of, MdEntry::La]),
+            ..WsConfig::default()
+        };
+        let mut engine = WsEngine::new(cfg).unwrap();
+        engine.handle_event(
+            WsEvent::Subscribe(vec![
+                ProductId::rofx("MERV - XMEV - CABLE - 1D").unwrap(),
+                ProductId::rofx("MERV - XMEV - SYNB30 - 72hs").unwrap(),
+                ProductId::rofx("DLR/SPOT").unwrap(),
+            ]),
+            Duration::ZERO,
+        );
+        engine.handle_event(WsEvent::Start, Duration::ZERO);
+        engine.handle_event(WsEvent::AuthSucceeded(tok("tok-custom")), Duration::ZERO);
+        let connected = engine.handle_event(WsEvent::Connected, Duration::ZERO);
+
+        let sent_frames: Vec<&str> = connected
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                WsCommand::SendText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent_frames.len(), 2);
+        assert!(sent_frames[0].contains(r#""entries":["BI","OF","LA"]"#));
+        assert!(sent_frames[0].contains("MERV - XMEV - CABLE - 1D"));
+        assert!(sent_frames[0].contains("MERV - XMEV - SYNB30 - 72hs"));
+        assert!(sent_frames[1].contains(r#""entries":["IV","LA","OP","CL","HI","LO"]"#));
+        assert!(sent_frames[1].contains("DLR/SPOT"));
     }
 }

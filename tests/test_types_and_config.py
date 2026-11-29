@@ -73,6 +73,13 @@ def test_credentials_and_config_redaction_and_guards(monkeypatch: pytest.MonkeyP
             "wss://api.broker.example.test/",
             creds,
         )
+    with pytest.raises(ConfigError, match="LIVE:<BROKER>"):
+        XomsConfig(
+            "ECO",
+            "https://api.broker.example.test",
+            "wss://api.broker.example.test/",
+            creds,
+        )
 
     monkeypatch.setenv("XOMS_ENV", "LIVE:ECO")
     monkeypatch.setenv("XOMS_API_URL", "https://api.broker.example.test")
@@ -92,6 +99,10 @@ def test_ws_config_validation_and_frozen_immutability() -> None:
         WsConfig(subscription_level=9)
     with pytest.raises(WsError):
         WsConfig(heartbeat_interval_ms=30_000, idle_timeout_ms=30_000)
+    with pytest.raises(WsError):
+        WsConfig(subscription_entries=[])
+    with pytest.raises(WsError):
+        WsConfig(subscription_entries=["TC"])
 
     creds = _synth_creds()
     cfg = XomsConfig(
@@ -101,10 +112,28 @@ def test_ws_config_validation_and_frozen_immutability() -> None:
         creds,
     )
     ws_cfg = WsConfig()
+    assert ws_cfg.subscription_entries is None
+    custom_ws = WsConfig(subscription_entries=["BI", "of", "LA", "BI"])
+    assert custom_ws.subscription_entries == ("BI", "OF", "LA")
     retry = RetryPolicy()
     pid = ProductId("SYNA")
     parsed = ParsedSymbol.parse("MERV - XMEV - SYNA - 24hs")
     caucion = pyxoms.CaucionSymbol.parse("MERV - XMEV - PESOS - 7D")
+    cable = pyxoms.CaucionSymbol.parse("MERV - XMEV - CABLE - 1D")
+    assert cable.currency == "CABLE"
+    assert cable.iso_code == "USD"
+    assert cable.term_days == 1
+    assert ParsedSymbol.parse("MERV - XMEV - CABLE - 1D").kind == "byma_caucion"
+
+    for suffix in ("72hs", "T0", "T1", "T2", "CN", "PL"):
+        sym_other = ParsedSymbol.parse(f"MERV - XMEV - SYNB30 - {suffix}")
+        assert sym_other.kind == "byma_other"
+        assert sym_other.byma_ticker == "SYNB30"
+        assert sym_other.settlement is None
+
+    for bad_sym in ("MERV - XMEV - SYNA - 1D", "MERV - XMEV - SYNA - BOGUS"):
+        with pytest.raises(ProtocolError):
+            ParsedSymbol.parse(bad_sym)
 
     for obj, attr, val in (
         (creds, "has_account", False),
@@ -156,12 +185,22 @@ def test_catalog_preserves_decimals_utc_dates_byma_and_caucion() -> None:
                     "segment": "DDA",
                     "currency": "ARS",
                 },
+                {
+                    "instrumentId": {"symbol": "MERV - XMEV - CABLE - 3D", "marketId": "ROFX"},
+                    "segment": "DDA",
+                    "currency": "USD",
+                },
+                {
+                    "instrumentId": {"symbol": "MERV - XMEV - SYNB30 - 72hs", "marketId": "ROFX"},
+                    "segment": "DDA",
+                    "currency": "USD",
+                },
             ],
         }
     )
 
     catalog = InstrumentCatalog.parse_json(payload)
-    assert len(catalog) == 5
+    assert len(catalog) == 7
     assert catalog.is_empty is False
     assert catalog.contains("SYNFUT/MAR26")
 
@@ -191,7 +230,21 @@ def test_catalog_preserves_decimals_utc_dates_byma_and_caucion() -> None:
     longest = curve.longest()
     assert shortest is not None and shortest[0] == 1
     assert longest is not None and longest[0] == 30
-    assert len(catalog.filter_by_segment("DDA")) == 4
+    assert len(catalog.filter_by_segment("DDA")) == 6
+
+    reloaded = InstrumentCatalog.parse_json(catalog.to_json())
+    assert len(reloaded) == len(catalog)
+    assert reloaded.symbols() == catalog.symbols()
+    reloaded_fut = reloaded.get("SYNFUT/MAR26")
+    assert reloaded_fut is not None
+    assert reloaded_fut.maturity_date == date(2026, 3, 31)
+    assert reloaded_fut.min_price_increment == Decimal("0.25")
+    assert reloaded.caucion_curve("CABLE").currency == "CABLE"
+    assert [days for days, _ in reloaded.caucion_curve("CABLE").items()] == [3]
+    assert reloaded.caucion_curve("DOLAR").is_empty is True
+    other_inst = reloaded.get("MERV - XMEV - SYNB30 - 72hs")
+    assert other_inst is not None and other_inst.parsed is not None
+    assert other_inst.parsed.kind == "byma_other"
 
 
 def test_conflator_delta_merge_book_clear_and_batch_gil_release() -> None:

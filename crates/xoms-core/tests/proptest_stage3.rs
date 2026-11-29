@@ -24,7 +24,11 @@ use xoms_core::ws::{
 };
 
 fn arb_currency() -> impl Strategy<Value = CaucionCurrency> {
-    prop_oneof![Just(CaucionCurrency::Pesos), Just(CaucionCurrency::Dolar)]
+    prop_oneof![
+        Just(CaucionCurrency::Pesos),
+        Just(CaucionCurrency::Dolar),
+        Just(CaucionCurrency::Cable),
+    ]
 }
 
 fn arb_synthetic_product() -> impl Strategy<Value = ProductId> {
@@ -272,7 +276,10 @@ proptest! {
         prop_assert!(CaucionTerm::new(bad_days).is_err());
         let bad_wire = format!("MERV - XMEV - {currency} - {bad_days}D");
         prop_assert!(ParsedSymbol::parse(&bad_wire).is_err());
-        prop_assert!(ParsedSymbol::parse("MERV - XMEV - SYNA - 72hs").is_err());
+        let t72 = ParsedSymbol::parse("MERV - XMEV - SYNA - 72hs").unwrap();
+        prop_assert_eq!(t72.settlement(), None);
+        prop_assert_eq!(t72.byma_ticker(), Some("SYNA"));
+        prop_assert!(ParsedSymbol::parse("MERV - XMEV - SYNA - BOGUS").is_err());
         prop_assert!(ParsedSymbol::parse("MERV - XMEV - SYNA - 1D").is_err());
         prop_assert!(ParsedSymbol::parse("MERV - XMEV - SYNPESOS - 1D").is_err());
     }

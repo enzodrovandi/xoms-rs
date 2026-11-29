@@ -36,7 +36,7 @@ pub enum ConfigError {
     MissingEnvVar(&'static str),
 
     /// The configured environment value is unrecognized or malformed.
-    #[error("invalid environment value: {0}")]
+    #[error("invalid environment value '{0}' (expected 'REMARKET', 'LIVE', or 'LIVE:<BROKER>', e.g. 'LIVE:ECO')")]
     InvalidEnvironment(String),
 
     /// An endpoint URL could not be parsed.

@@ -79,7 +79,7 @@ pub fn opt_decimal_to_py(py: Python<'_>, value: Option<Decimal>) -> PyResult<Opt
     value.map(|d| decimal_to_py(py, d)).transpose()
 }
 
-/// Parses `"PESOS"`/`"ARS"` or `"DOLAR"`/`"DOLARES"`/`"USD"` into [`CaucionCurrency`].
+/// Parses `"PESOS"`/`"ARS"`, `"DOLAR"`/`"DOLARES"`/`"USD"`, or `"CABLE"` into [`CaucionCurrency`].
 pub fn parse_caucion_currency(raw: &str) -> PyResult<CaucionCurrency> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("ARS") {
@@ -114,6 +114,7 @@ pub fn parse_symbol_products(symbols: &[String]) -> PyResult<Vec<ProductId>> {
 pub fn instrument_kind_label(kind: &InstrumentKind) -> &'static str {
     match kind {
         InstrumentKind::Byma { .. } => "byma",
+        InstrumentKind::BymaOther { .. } => "byma_other",
         InstrumentKind::BymaCaucion(_) => "byma_caucion",
         InstrumentKind::Index => "index",
         InstrumentKind::Standard => "standard",

@@ -194,6 +194,28 @@ impl InstrumentCatalog {
         self.instruments.iter().map(|inst| inst.symbol.as_str())
     }
 
+    /// Serializes this catalog into a Primary-compatible JSON envelope (`status: "OK"`).
+    ///
+    /// Preserves instrument insertion order, exact `Decimal` fields, and ISO `YYYY-MM-DD`
+    /// maturity dates so callers can persist catalogs and reload them losslessly via
+    /// [`Self::parse_json_str`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::InvalidJson`] if JSON serialization fails.
+    pub fn to_json(&self) -> Result<String, ProtocolError> {
+        let instruments: Vec<SerializableCatalogItem<'_>> = self
+            .instruments
+            .iter()
+            .map(SerializableCatalogItem::from_instrument)
+            .collect();
+        let envelope = SerializableCatalogEnvelope {
+            status: "OK",
+            instruments,
+        };
+        serde_json::to_string(&envelope).map_err(|err| ProtocolError::InvalidJson(err.to_string()))
+    }
+
     /// Collects all listed BYMA settlements (`CI`, `24hs`, `48hs`) for `ticker` without collapsing them.
     #[must_use]
     pub fn byma_settlements(&self, ticker: &str) -> BymaSettlementQuotes<&Instrument> {
@@ -264,6 +286,69 @@ impl InstrumentCatalog {
                     .is_some_and(|cfi| cfi.trim().to_ascii_uppercase().starts_with(&target))
             })
             .collect()
+    }
+}
+
+#[derive(Serialize)]
+struct SerializableCatalogEnvelope<'a> {
+    status: &'static str,
+    instruments: Vec<SerializableCatalogItem<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SerializableInstrumentId<'a> {
+    symbol: &'a str,
+    market_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SerializableCatalogItem<'a> {
+    instrument_id: SerializableInstrumentId<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segment: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cfi_code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    currency: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maturity_date: Option<Date>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_price_increment: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tick_size: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_trade_vol: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_trade_vol: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract_multiplier: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    round_lot: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    security_description: Option<&'a str>,
+}
+
+impl<'a> SerializableCatalogItem<'a> {
+    fn from_instrument(inst: &'a Instrument) -> Self {
+        Self {
+            instrument_id: SerializableInstrumentId {
+                symbol: &inst.symbol,
+                market_id: inst.market_id.as_str(),
+            },
+            segment: inst.segment.as_deref(),
+            cfi_code: inst.cfi_code.as_deref(),
+            currency: inst.currency.as_deref(),
+            maturity_date: inst.maturity_date,
+            min_price_increment: inst.min_price_increment,
+            tick_size: inst.tick_size,
+            min_trade_vol: inst.min_trade_vol,
+            max_trade_vol: inst.max_trade_vol,
+            contract_multiplier: inst.contract_multiplier,
+            round_lot: inst.round_lot,
+            security_description: inst.security_description.as_deref(),
+        }
     }
 }
 
@@ -632,5 +717,53 @@ mod tests {
             .unwrap()
             .parsed
             .is_none());
+    }
+
+    #[test]
+    fn to_json_roundtrips_catalog_losslessly_including_cable_and_byma_other() {
+        let payload = r#"{
+            "status": "OK",
+            "instruments": [
+                {
+                    "instrumentId": {"symbol": "SYNFUT/MAR26", "marketId": "ROFX"},
+                    "segment": {"marketSegmentId": "DDF"},
+                    "cfiCode": "FXXXSX",
+                    "currency": "ARS",
+                    "maturityDate": "20260331",
+                    "minPriceIncrement": "0.50",
+                    "tickSize": "0.25",
+                    "minTradeVol": 1,
+                    "maxTradeVol": 10000,
+                    "contractMultiplier": "1000.0",
+                    "roundLot": 1,
+                    "securityDescription": "Synthetic USD Future"
+                },
+                {
+                    "instrumentId": {"symbol": "MERV - XMEV - SYNB30 - 72hs", "marketId": "ROFX"},
+                    "segment": "DDA",
+                    "currency": "USD"
+                },
+                {
+                    "instrumentId": {"symbol": "MERV - XMEV - CABLE - 1D", "marketId": "ROFX"},
+                    "segment": "DDA"
+                }
+            ]
+        }"#;
+        let catalog = InstrumentCatalog::parse_json_str(payload).unwrap();
+        let exported = catalog.to_json().unwrap();
+        let reloaded = InstrumentCatalog::parse_json_str(&exported).unwrap();
+
+        assert_eq!(reloaded, catalog);
+        assert_eq!(reloaded.caucion_curve(CaucionCurrency::Cable).len(), 1);
+        assert_eq!(
+            reloaded
+                .get("MERV - XMEV - SYNB30 - 72hs")
+                .unwrap()
+                .parsed
+                .as_ref()
+                .unwrap()
+                .byma_ticker(),
+            Some("SYNB30")
+        );
     }
 }

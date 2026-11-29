@@ -1,5 +1,7 @@
 //! Frozen Python domain, configuration, catalog, and conflation types for `pyxoms`.
 
+use std::collections::HashSet;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,14 +15,14 @@ use xoms_core::config::{
     Credentials as CoreCredentials, Environment, XomsConfig as CoreXomsConfig,
 };
 use xoms_core::conflation::{ConflatedQuote as CoreConflatedQuote, Conflator as CoreConflator};
-use xoms_core::error::ProtocolError as CoreProtocolError;
+use xoms_core::error::{ProtocolError as CoreProtocolError, WsError as CoreWsError};
 use xoms_core::protocol::md::MarketDataMessage;
 use xoms_core::rest::{
     Instrument as CoreInstrument, InstrumentCatalog as CoreInstrumentCatalog,
     RetryPolicy as CoreRetryPolicy,
 };
 use xoms_core::types::{
-    BymaSettlementQuotes as CoreBymaSettlementQuotes, ParsedSymbol as CoreParsedSymbol,
+    BymaSettlementQuotes as CoreBymaSettlementQuotes, MdEntry, ParsedSymbol as CoreParsedSymbol,
     ProductId as CoreProductId, QuoteLevel as CoreQuoteLevel, Settlement,
     TradePrint as CoreTradePrint,
 };
@@ -217,6 +219,22 @@ impl WsConfig {
     }
 }
 
+fn parse_subscription_entries(raw: Option<Vec<String>>) -> PyResult<Option<Vec<MdEntry>>> {
+    let Some(items) = raw else {
+        return Ok(None);
+    };
+    let mut seen = HashSet::new();
+    let mut parsed = Vec::with_capacity(items.len());
+    for entry in items {
+        let code = MdEntry::from_str(&entry)
+            .map_err(|err| ws_err(CoreWsError::Config(err.to_string())))?;
+        if seen.insert(code) {
+            parsed.push(code);
+        }
+    }
+    Ok(Some(parsed))
+}
+
 impl From<CoreWsConfig> for WsConfig {
     fn from(inner: CoreWsConfig) -> Self {
         Self { inner }
@@ -238,6 +256,7 @@ impl WsConfig {
         max_backoff_ms=30_000,
         jitter_ratio_pct=25,
         max_reconnect_attempts=None,
+        subscription_entries=None,
     ))]
     fn new(
         max_symbols_per_batch: usize,
@@ -250,11 +269,14 @@ impl WsConfig {
         max_backoff_ms: u64,
         jitter_ratio_pct: u8,
         max_reconnect_attempts: Option<u32>,
+        subscription_entries: Option<Vec<String>>,
     ) -> PyResult<Self> {
+        let parsed_entries = parse_subscription_entries(subscription_entries)?;
         let inner = CoreWsConfig {
             max_symbols_per_batch,
             subscription_level,
             subscription_depth,
+            subscription_entries: parsed_entries,
             heartbeat_interval: Duration::from_millis(heartbeat_interval_ms),
             idle_timeout: Duration::from_millis(idle_timeout_ms),
             healthy_session_threshold: Duration::from_millis(healthy_session_threshold_ms),
@@ -318,6 +340,19 @@ impl WsConfig {
     #[getter]
     fn max_reconnect_attempts(&self) -> Option<u32> {
         self.inner.backoff.max_reconnect_attempts
+    }
+
+    #[getter]
+    fn subscription_entries(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+        self.inner
+            .subscription_entries
+            .as_ref()
+            .map(|entries| {
+                let labels: Vec<&'static str> =
+                    entries.iter().map(|entry| entry.as_str()).collect();
+                PyTuple::new(py, labels).map(Bound::unbind)
+            })
+            .transpose()
     }
 
     fn __repr__(&self) -> String {
@@ -462,7 +497,7 @@ impl TradePrint {
     }
 }
 
-/// Parsed BYMA caucion contract (`MERV - XMEV - <PESOS|DOLAR> - <1..=365>D`).
+/// Parsed BYMA caucion contract (`MERV - XMEV - <PESOS|DOLAR|CABLE> - <1..=365>D`).
 #[pyclass(frozen, eq, hash, module = "pyxoms")]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct CaucionSymbol {
@@ -647,7 +682,7 @@ impl BymaSettlementQuotes {
     }
 }
 
-/// Ordered caucion term curve for a single currency (`PESOS` or `DOLAR`), sorted shortest-to-longest.
+/// Ordered caucion term curve for a single currency (`PESOS`, `DOLAR`, or `CABLE`), sorted shortest-to-longest.
 #[pyclass(frozen, module = "pyxoms")]
 pub struct CaucionCurve {
     currency: CaucionCurrency,
@@ -850,9 +885,16 @@ impl From<CoreInstrumentCatalog> for InstrumentCatalog {
 #[pymethods]
 impl InstrumentCatalog {
     #[classmethod]
-    fn parse_json(_cls: &Bound<'_, PyType>, payload: &str) -> PyResult<Self> {
-        let catalog = CoreInstrumentCatalog::parse_json_str(payload).map_err(protocol_err)?;
+    fn parse_json(cls: &Bound<'_, PyType>, payload: &str) -> PyResult<Self> {
+        let catalog = cls
+            .py()
+            .detach(|| CoreInstrumentCatalog::parse_json_str(payload))
+            .map_err(protocol_err)?;
         Ok(Self::from(catalog))
+    }
+
+    fn to_json(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.inner.to_json()).map_err(protocol_err)
     }
 
     fn __len__(&self) -> usize {

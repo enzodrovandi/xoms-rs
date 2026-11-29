@@ -251,7 +251,7 @@ mod tests {
 
         assert_eq!(
             json,
-            r#"{"type":"smd","level":1,"entries":["BI","OF","LA","OP","CL","SE","OI","EV"],"products":[{"symbol":"MERV - XMEV - SYNA - 24hs","marketId":"ROFX"}],"depth":1}"#
+            r#"{"type":"smd","level":1,"entries":["BI","OF","LA","OP","CL","SE","OI","EV","NV","TV","HI","LO"],"products":[{"symbol":"MERV - XMEV - SYNA - 24hs","marketId":"ROFX"}],"depth":1}"#
         );
 
         let type_pos = json.find(r#""type":"smd""#).unwrap();

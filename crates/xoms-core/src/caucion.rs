@@ -9,22 +9,25 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::error::ProtocolError;
 use crate::types::{ProductId, DEFAULT_MARKET_ID};
 
-/// Currency denomination of a BYMA caucion contract (`PESOS` or `DOLAR`).
+/// Currency denomination of a BYMA caucion contract (`PESOS`, `DOLAR`, or `CABLE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CaucionCurrency {
     /// Argentine peso caucion (`MERV - XMEV - PESOS - <N>D`).
     Pesos,
-    /// US dollar caucion (`MERV - XMEV - DOLAR - <N>D`).
+    /// US dollar (MEP/local) caucion (`MERV - XMEV - DOLAR - <N>D`).
     Dolar,
+    /// US dollar cable (CCL) caucion (`MERV - XMEV - CABLE - <N>D`).
+    Cable,
 }
 
 impl CaucionCurrency {
-    /// Returns the Primary / BYMA wire ticker segment (`"PESOS"` or `"DOLAR"`).
+    /// Returns the Primary / BYMA wire ticker segment (`"PESOS"`, `"DOLAR"`, or `"CABLE"`).
     #[must_use]
     pub const fn as_wire_segment(self) -> &'static str {
         match self {
             Self::Pesos => "PESOS",
             Self::Dolar => "DOLAR",
+            Self::Cable => "CABLE",
         }
     }
 
@@ -33,7 +36,7 @@ impl CaucionCurrency {
     pub const fn iso_code(self) -> &'static str {
         match self {
             Self::Pesos => "ARS",
-            Self::Dolar => "USD",
+            Self::Dolar | Self::Cable => "USD",
         }
     }
 }
@@ -53,6 +56,8 @@ impl FromStr for CaucionCurrency {
             Ok(Self::Pesos)
         } else if trimmed.eq_ignore_ascii_case("DOLAR") || trimmed.eq_ignore_ascii_case("DOLARES") {
             Ok(Self::Dolar)
+        } else if trimmed.eq_ignore_ascii_case("CABLE") {
+            Ok(Self::Cable)
         } else {
             Err(ProtocolError::InvalidSymbol(s.to_owned()))
         }
@@ -124,10 +129,10 @@ impl FromStr for CaucionTerm {
     }
 }
 
-/// Parsed BYMA caucion contract (`MERV - XMEV - <CURRENCY> - <N>D`).
+/// Parsed BYMA caucion contract (`MERV - XMEV - <PESOS|DOLAR|CABLE> - <N>D`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CaucionSymbol {
-    /// Contract currency (`PESOS` or `DOLAR`).
+    /// Contract currency (`PESOS`, `DOLAR`, or `CABLE`).
     pub currency: CaucionCurrency,
     /// Contract tenor in days (`1..=365`).
     pub term: CaucionTerm,
@@ -145,7 +150,7 @@ impl CaucionSymbol {
     /// # Errors
     ///
     /// Returns [`ProtocolError::InvalidSymbol`] if the segments do not match
-    /// `MERV - XMEV - <PESOS|DOLAR> - <1..=365>D`.
+    /// `MERV - XMEV - <PESOS|DOLAR|CABLE> - <1..=365>D`.
     pub fn parse(raw: &str) -> Result<Self, ProtocolError> {
         let trimmed = raw.trim();
         let parts: Vec<&str> = trimmed.split(" - ").map(str::trim).collect();
@@ -278,13 +283,24 @@ mod tests {
         assert_eq!(usd.term.days(), 30);
         assert_eq!(usd.wire_symbol(), "MERV - XMEV - DOLAR - 30D");
 
+        let cable = CaucionSymbol::parse("MERV - XMEV - CABLE - 1D").unwrap();
+        assert_eq!(cable.currency, CaucionCurrency::Cable);
+        assert_eq!(cable.currency.as_wire_segment(), "CABLE");
+        assert_eq!(cable.currency.iso_code(), "USD");
+        assert_eq!(cable.term.days(), 1);
+        assert_eq!(cable.wire_symbol(), "MERV - XMEV - CABLE - 1D");
+        assert_ne!(cable.currency, CaucionCurrency::Dolar);
+
         for bad in [
             "MERV - XMEV - PESOS - 0D",
+            "MERV - XMEV - CABLE - 0D",
             "MERV - XMEV - PESOS - 366D",
+            "MERV - XMEV - CABLE - 366D",
             "MERV - XMEV - PESOS - +7D",
             "MERV - XMEV - PESOS - -1D",
             "MERV - XMEV - PESOS - D",
             "MERV - XMEV - PESOS - 72hs",
+            "MERV - XMEV - CABLE - 72hs",
             "MERV - XMEV - SYNPESOS - 1D",
             "MERV - XMEV - SYNA - 1D",
             "PESOS - 1D",

@@ -291,3 +291,44 @@ def test_unawaited_stream_coroutines_have_no_eager_side_effects() -> None:
         assert stream.is_closed is True
 
     asyncio.run(run())
+
+
+def test_stream_supports_cable_byma_other_and_custom_subscription_entries() -> None:
+    async def run() -> None:
+        ws_cfg = WsConfig(subscription_entries=["BI", "OF", "LA"])
+        hold_gate = _testing.SyntheticGate()
+        stream = _testing.create_synthetic_stream(
+            [
+                _md_frame("MERV - XMEV - SYNB30 - 72hs", "250.50", ts=1_700_000_000),
+                _md_frame("MERV - XMEV - CABLE - 1D", "42.25", ts=1_700_000_001),
+            ],
+            symbols=["MERV - XMEV - SYNB30 - 72hs"],
+            ws_config=ws_cfg,
+            hold_open_gate=hold_gate,
+        )
+
+        async with stream:
+            await stream.subscribe(["MERV - XMEV - CABLE - 1D"])
+            while stream.stats().md_frames_processed < 2:
+                batch = await stream.wait_dirty(timeout_ms=2_000)
+                if not batch:
+                    break
+
+            q_other = stream.get_quote("MERV - XMEV - SYNB30 - 72hs")
+            assert q_other is not None and q_other.parsed_symbol is not None
+            assert q_other.parsed_symbol.kind == "byma_other"
+            assert q_other.parsed_symbol.byma_ticker == "SYNB30"
+            assert q_other.settlement is None
+
+            cable_curve = stream.caucion_curve("CABLE")
+            assert cable_curve.currency == "CABLE"
+            assert cable_curve.iso_code == "USD"
+            assert len(cable_curve) == 1
+            shortest = cable_curve.shortest()
+            assert shortest is not None and shortest[0] == 1
+            assert shortest[1].last is not None and shortest[1].last.price == Decimal("42.25")
+            assert stream.caucion_curve("DOLAR").is_empty is True
+
+            hold_gate.release()
+
+    asyncio.run(run())

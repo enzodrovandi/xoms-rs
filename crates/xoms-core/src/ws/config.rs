@@ -5,6 +5,7 @@ use std::hash::BuildHasher;
 use std::time::Duration;
 
 use crate::error::WsError;
+use crate::types::MdEntry;
 
 /// Default maximum symbols bundled into a single `smd` subscription frame.
 pub const DEFAULT_MAX_SYMBOLS_PER_BATCH: usize = 50;
@@ -160,6 +161,8 @@ pub struct WsConfig {
     pub subscription_level: u8,
     /// Optional Primary API `smd` book depth (`>= 1` when `Some`).
     pub subscription_depth: Option<u8>,
+    /// Optional custom `smd` entry codes for standard instruments (`None` uses [`crate::types::STANDARD_MD_ENTRIES`]).
+    pub subscription_entries: Option<Vec<MdEntry>>,
     /// Interval after which `Tick` emits `SendPing` when no traffic or ping was sent recently.
     pub heartbeat_interval: Duration,
     /// Maximum silence duration before `Tick` closes the connection and schedules a reconnect.
@@ -178,6 +181,7 @@ impl Default for WsConfig {
             max_symbols_per_batch: DEFAULT_MAX_SYMBOLS_PER_BATCH,
             subscription_level: 1,
             subscription_depth: Some(1),
+            subscription_entries: None,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             healthy_session_threshold: DEFAULT_HEALTHY_SESSION_THRESHOLD,
@@ -208,6 +212,15 @@ impl WsConfig {
         if self.subscription_depth == Some(0) {
             return Err(WsError::Config(
                 "subscription_depth must be greater than zero".to_owned(),
+            ));
+        }
+        if self
+            .subscription_entries
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+        {
+            return Err(WsError::Config(
+                "subscription_entries must not be empty when specified".to_owned(),
             ));
         }
         if self.heartbeat_interval.is_zero() {
@@ -279,5 +292,17 @@ mod tests {
             ..WsConfig::default()
         };
         assert!(matches!(bad_jitter.validate(), Err(WsError::Config(_))));
+
+        let empty_entries = WsConfig {
+            subscription_entries: Some(Vec::new()),
+            ..WsConfig::default()
+        };
+        assert!(matches!(empty_entries.validate(), Err(WsError::Config(_))));
+
+        let custom_entries = WsConfig {
+            subscription_entries: Some(vec![MdEntry::Bi, MdEntry::Of, MdEntry::La]),
+            ..WsConfig::default()
+        };
+        assert!(custom_entries.validate().is_ok());
     }
 }

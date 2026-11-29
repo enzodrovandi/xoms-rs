@@ -23,6 +23,10 @@ pub const STANDARD_MD_ENTRIES: &[MdEntry] = &[
     MdEntry::Se,
     MdEntry::Oi,
     MdEntry::Ev,
+    MdEntry::Nv,
+    MdEntry::Tv,
+    MdEntry::Hi,
+    MdEntry::Lo,
 ];
 
 /// Market data entry codes requested for index symbols (includes `IV` index value).
@@ -128,17 +132,34 @@ impl FromStr for Settlement {
     }
 }
 
+/// Recognized non-core BYMA settlement/modality suffixes accepted in `BymaOther`.
+const BYMA_OTHER_SUFFIXES: &[&str] = &["72hs", "T0", "T1", "T2", "CN", "PL"];
+
+fn is_supported_byma_other_suffix(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    BYMA_OTHER_SUFFIXES
+        .iter()
+        .any(|suffix| trimmed.eq_ignore_ascii_case(suffix))
+}
+
 /// Classification of a Primary API / xOMS symbol string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum InstrumentKind {
-    /// BYMA cash equity/bond instrument with explicit settlement horizon.
+    /// BYMA cash equity/bond instrument with explicit core settlement horizon (`CI`, `24hs`, `48hs`).
     Byma {
         /// Underlying BYMA ticker segment (e.g. `SYNA`).
         ticker: String,
         /// Settlement horizon (`CI`, `24hs`, or `48hs`).
         settlement: Settlement,
     },
-    /// BYMA caucion (securities repo / money-market) contract (`PESOS` / `DOLAR`, `1..=365` days).
+    /// BYMA instrument with recognized non-core settlement/modality suffix (`72hs`, `T0`, `T1`, `T2`, `CN`, `PL`).
+    BymaOther {
+        /// Underlying BYMA ticker segment (e.g. `SYNB30`).
+        ticker: String,
+        /// Non-core settlement or modality suffix preserving trimmed wire text.
+        suffix: String,
+    },
+    /// BYMA caucion (securities repo / money-market) contract (`PESOS` / `DOLAR` / `CABLE`, `1..=365` days).
     BymaCaucion(CaucionSymbol),
     /// Spot or reference index (e.g. `DLR/SPOT` or `DOLAR/MTR`).
     Index,
@@ -199,6 +220,17 @@ impl ParsedSymbol {
                     kind: InstrumentKind::BymaCaucion(CaucionSymbol::new(currency, term)),
                 });
             }
+            if parts[2].parse::<CaucionCurrency>().is_err()
+                && is_supported_byma_other_suffix(parts[3])
+            {
+                return Ok(Self {
+                    raw: trimmed.to_owned(),
+                    kind: InstrumentKind::BymaOther {
+                        ticker: parts[2].to_owned(),
+                        suffix: parts[3].to_owned(),
+                    },
+                });
+            }
             return Err(ProtocolError::InvalidSymbol(raw.to_owned()));
         }
 
@@ -226,22 +258,25 @@ impl ParsedSymbol {
         &self.kind
     }
 
-    /// Returns the BYMA settlement horizon when this symbol is a BYMA instrument.
+    /// Returns the BYMA settlement horizon when this symbol is a core BYMA instrument (`CI`, `24hs`, `48hs`).
     #[must_use]
     pub fn settlement(&self) -> Option<Settlement> {
         match &self.kind {
             InstrumentKind::Byma { settlement, .. } => Some(*settlement),
-            InstrumentKind::BymaCaucion(_) | InstrumentKind::Index | InstrumentKind::Standard => {
-                None
-            }
+            InstrumentKind::BymaOther { .. }
+            | InstrumentKind::BymaCaucion(_)
+            | InstrumentKind::Index
+            | InstrumentKind::Standard => None,
         }
     }
 
-    /// Returns the BYMA ticker segment when this symbol is a BYMA instrument.
+    /// Returns the BYMA ticker segment when this symbol is a BYMA equity/bond instrument.
     #[must_use]
     pub fn byma_ticker(&self) -> Option<&str> {
         match &self.kind {
-            InstrumentKind::Byma { ticker, .. } => Some(ticker),
+            InstrumentKind::Byma { ticker, .. } | InstrumentKind::BymaOther { ticker, .. } => {
+                Some(ticker)
+            }
             InstrumentKind::BymaCaucion(_) | InstrumentKind::Index | InstrumentKind::Standard => {
                 None
             }
@@ -253,7 +288,10 @@ impl ParsedSymbol {
     pub fn caucion(&self) -> Option<CaucionSymbol> {
         match &self.kind {
             InstrumentKind::BymaCaucion(sym) => Some(*sym),
-            InstrumentKind::Byma { .. } | InstrumentKind::Index | InstrumentKind::Standard => None,
+            InstrumentKind::Byma { .. }
+            | InstrumentKind::BymaOther { .. }
+            | InstrumentKind::Index
+            | InstrumentKind::Standard => None,
         }
     }
 
@@ -512,14 +550,33 @@ mod tests {
         assert_eq!(quotes.t24h(), Some(&Decimal::new(105500, 2)));
         assert_eq!(quotes.t48h(), None);
 
-        let invalid = ParsedSymbol::parse("MERV - XMEV - SYNA - 72hs").unwrap_err();
-        assert!(matches!(invalid, ProtocolError::InvalidSymbol(_)));
-
-        let invalid_equity_tenor = ParsedSymbol::parse("MERV - XMEV - SYNA - 1D").unwrap_err();
+        let t72 = ParsedSymbol::parse("MERV - XMEV - SYNA - 72hs").unwrap();
+        assert_eq!(t72.settlement(), None);
+        assert_eq!(t72.byma_ticker(), Some("SYNA"));
         assert!(matches!(
-            invalid_equity_tenor,
-            ProtocolError::InvalidSymbol(_)
+            t72.kind(),
+            InstrumentKind::BymaOther { ticker, suffix } if ticker == "SYNA" && suffix == "72hs"
         ));
+
+        for other in ["T0", "T1", "T2", "CN", "PL"] {
+            let sym = ParsedSymbol::parse(&format!("MERV - XMEV - SYNA - {other}")).unwrap();
+            assert_eq!(sym.settlement(), None);
+            assert_eq!(sym.byma_ticker(), Some("SYNA"));
+            assert!(matches!(sym.kind(), InstrumentKind::BymaOther { .. }));
+        }
+
+        for bad in [
+            "MERV - XMEV - SYNA - BOGUS",
+            "MERV - XMEV - SYNA - 1D",
+            "MERV - XMEV - PESOS - 72hs",
+            "MERV - XMEV - SYNPESOS - 1D",
+        ] {
+            let invalid = ParsedSymbol::parse(bad).unwrap_err();
+            assert!(
+                matches!(invalid, ProtocolError::InvalidSymbol(_)),
+                "expected InvalidSymbol for {bad:?}"
+            );
+        }
 
         let caucion = ParsedSymbol::parse("MERV - XMEV - PESOS - 7D").unwrap();
         assert_eq!(
@@ -531,6 +588,15 @@ mod tests {
         );
         assert_eq!(caucion.settlement(), None);
         assert_eq!(caucion.byma_ticker(), None);
+
+        let cable = ParsedSymbol::parse("MERV - XMEV - CABLE - 1D").unwrap();
+        assert_eq!(
+            cable.caucion(),
+            Some(CaucionSymbol::new(
+                CaucionCurrency::Cable,
+                CaucionTerm::new(1).unwrap()
+            ))
+        );
     }
 
     #[test]
