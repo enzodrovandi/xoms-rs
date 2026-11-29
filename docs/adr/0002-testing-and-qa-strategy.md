@@ -56,7 +56,7 @@ Each milestone requires its corresponding QA layer before merging into `main`:
 ### 4. Pre-`v0.1.0` & Opt-In Out-of-CI Gates
 
 - **Coverage-guided fuzzing (`cargo-fuzz` / `libFuzzer`, nightly)**: Bounded local or nightly fuzzing campaigns targeting untrusted network parsers (`parse_inbound_frame`, `ParsedSymbol::parse`, REST catalog decoders) to verify zero panics, hangs, or unbounded allocations under malformed payloads.
-- **Manual opt-in reMarkets smoke test (`#[ignore]`)**: An `#[ignore]` integration test or example binary run manually by maintainers with local `.env` credentials—never run in CI and never committing captured payloads—to catch upstream Primary/xOMS wire-protocol changes early.
+- **Manual opt-in reMarkets smoke test (`#[ignore]`)**: Provided via `crates/xoms-core/tests/remarkets_smoke.rs` (`#[ignore]`, enforcing `XOMS_ENV=REMARKET`) and `examples/remarkets_smoke.py`, run manually by maintainers with local `.env` credentials—never run in CI and never logging/committing real quotes or tokens—to catch upstream Primary/xOMS wire-protocol changes early.
 
 ## Consequences
 

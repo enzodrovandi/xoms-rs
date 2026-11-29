@@ -32,6 +32,10 @@ uv run python benchmarks/bench_pyxoms.py
 
 # 4. Replicar CI localmente (Rust + Python 3.12 y 3.14 sobre HEAD)
 ./scripts/ci-local.sh
+
+# 5. Smoke test manual opt-in contra reMarkets (fuera de CI; requiere .env local con XOMS_ENV=REMARKET)
+cargo test -p xoms-core --test remarkets_smoke -- --ignored --nocapture
+uv run python examples/remarkets_smoke.py
 ```
 
 ## Arquitectura
