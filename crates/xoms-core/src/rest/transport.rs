@@ -297,11 +297,30 @@ impl HttpTransport for ReqwestTransport {
 fn classify_reqwest_error(err: reqwest::Error) -> HttpTransportError {
     if err.is_timeout() {
         HttpTransportError::Timeout
+    } else if is_tls_error_chain(&err) {
+        HttpTransportError::Tls
     } else if err.is_connect() {
         HttpTransportError::Connect
     } else {
         HttpTransportError::Request
     }
+}
+
+fn is_tls_error_chain(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&dyn std::error::Error> = Some(err);
+    while let Some(node) = current {
+        let msg = node.to_string().to_ascii_lowercase();
+        if msg.contains("tls")
+            || msg.contains("rustls")
+            || msg.contains("certificate")
+            || msg.contains("webpki")
+            || msg.contains("handshake")
+        {
+            return true;
+        }
+        current = node.source();
+    }
+    false
 }
 
 /// Safely joins an endpoint `path` (e.g. `"/auth/getToken"`) onto `base` preserving any base prefix.
@@ -428,5 +447,35 @@ mod tests {
     #[test]
     fn reqwest_rustls_transport_constructs_cleanly() {
         assert!(ReqwestTransport::new().is_ok());
+    }
+
+    #[test]
+    fn tls_error_chain_detector_identifies_nested_tls_causes() {
+        #[derive(Debug)]
+        struct InnerTls;
+        impl fmt::Display for InnerTls {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("invalid peer certificate")
+            }
+        }
+        impl std::error::Error for InnerTls {}
+
+        #[derive(Debug)]
+        struct OuterConnect(Option<InnerTls>);
+        impl fmt::Display for OuterConnect {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("connection failed")
+            }
+        }
+        impl std::error::Error for OuterConnect {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.0
+                    .as_ref()
+                    .map(|inner| inner as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        assert!(is_tls_error_chain(&OuterConnect(Some(InnerTls))));
+        assert!(!is_tls_error_chain(&OuterConnect(None)));
     }
 }

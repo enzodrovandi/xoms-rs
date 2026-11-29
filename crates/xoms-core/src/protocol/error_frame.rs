@@ -1,9 +1,10 @@
 //! Inbound WebSocket frame router and `status: ERROR` missing-product parser.
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::error::ProtocolError;
-use crate::protocol::md::MarketDataMessage;
+use crate::protocol::md::{MarketDataMessage, RawMdFrame};
 use crate::types::ProductId;
 
 const MISSING_PRODUCT_SUFFIXES: &[&str] = &[
@@ -41,12 +42,16 @@ pub enum InboundFrame {
 }
 
 #[derive(Deserialize)]
-struct FrameHeader {
+#[serde(rename_all = "camelCase")]
+struct RawInboundEnvelope {
     #[serde(rename = "type")]
     frame_type: Option<String>,
     status: Option<String>,
     description: Option<String>,
     message: Option<String>,
+    timestamp: Option<Box<RawValue>>,
+    instrument_id: Option<Box<RawValue>>,
+    market_data: Option<Box<RawValue>>,
 }
 
 /// Extracts `<SYM>:<MKT>` from Primary missing-product error descriptions.
@@ -84,21 +89,24 @@ pub fn parse_missing_product(description: &str) -> Option<ProductId> {
 ///
 /// Returns [`ProtocolError`] if the payload is not valid JSON or an `Md` frame is malformed.
 pub fn parse_inbound_frame(payload: &str) -> Result<InboundFrame, ProtocolError> {
-    let header: FrameHeader =
+    let envelope: RawInboundEnvelope =
         serde_json::from_str(payload).map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
 
-    let is_error_status = header
+    let is_error_status = envelope
         .status
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("ERROR"));
-    let is_error_type = header
+    let is_error_type = envelope
         .frame_type
         .as_deref()
         .is_some_and(|t| t.eq_ignore_ascii_case("ERROR"));
 
     if is_error_status || is_error_type {
-        let status = header.status.unwrap_or_else(|| "ERROR".to_owned());
-        let description = header.description.or(header.message).unwrap_or_default();
+        let status = envelope.status.unwrap_or_else(|| "ERROR".to_owned());
+        let description = envelope
+            .description
+            .or(envelope.message)
+            .unwrap_or_default();
         let missing_product = parse_missing_product(&description);
         return Ok(InboundFrame::Error(ProtocolErrorFrame {
             status,
@@ -107,19 +115,25 @@ pub fn parse_inbound_frame(payload: &str) -> Result<InboundFrame, ProtocolError>
         }));
     }
 
-    if header
+    if envelope
         .frame_type
         .as_deref()
         .is_some_and(|t| t.eq_ignore_ascii_case("Md"))
     {
-        return MarketDataMessage::from_json(payload)
+        let raw_md = RawMdFrame {
+            msg_type: envelope.frame_type,
+            timestamp: envelope.timestamp,
+            instrument_id: envelope.instrument_id,
+            market_data: envelope.market_data,
+        };
+        return MarketDataMessage::from_raw_frame(raw_md)
             .map(Box::new)
             .map(InboundFrame::MarketData);
     }
 
     Ok(InboundFrame::Unknown {
-        frame_type: header.frame_type,
-        status: header.status,
+        frame_type: envelope.frame_type,
+        status: envelope.status,
     })
 }
 

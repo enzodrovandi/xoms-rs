@@ -61,7 +61,10 @@ impl MarketDataMessage {
     pub fn from_json(payload: &str) -> Result<Self, ProtocolError> {
         let frame: RawMdFrame = serde_json::from_str(payload)
             .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
+        Self::from_raw_frame(frame)
+    }
 
+    pub(crate) fn from_raw_frame(frame: RawMdFrame) -> Result<Self, ProtocolError> {
         let msg_type = frame.msg_type.ok_or(ProtocolError::MissingField("type"))?;
         if !msg_type.eq_ignore_ascii_case("Md") {
             return Err(ProtocolError::InvalidField {
@@ -75,9 +78,12 @@ impl MarketDataMessage {
             .ok_or(ProtocolError::MissingField("timestamp"))?;
         let timestamp = parse_timestamp_raw(&ts_raw)?;
 
-        let raw_inst = frame
+        let inst_raw = frame
             .instrument_id
+            .filter(|r| !is_raw_null(r))
             .ok_or(ProtocolError::MissingField("instrumentId"))?;
+        let raw_inst: RawInstrumentId = serde_json::from_str(inst_raw.get())
+            .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
         let raw_symbol = raw_inst
             .symbol
             .ok_or(ProtocolError::MissingField("instrumentId.symbol"))?;
@@ -144,12 +150,12 @@ impl MarketDataMessage {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawMdFrame {
+pub(crate) struct RawMdFrame {
     #[serde(rename = "type")]
-    msg_type: Option<String>,
-    timestamp: Option<Box<RawValue>>,
-    instrument_id: Option<RawInstrumentId>,
-    market_data: Option<Box<RawValue>>,
+    pub(crate) msg_type: Option<String>,
+    pub(crate) timestamp: Option<Box<RawValue>>,
+    pub(crate) instrument_id: Option<Box<RawValue>>,
+    pub(crate) market_data: Option<Box<RawValue>>,
 }
 
 #[derive(Deserialize)]

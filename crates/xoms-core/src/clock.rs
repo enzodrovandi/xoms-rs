@@ -1,6 +1,8 @@
 //! Deterministic clock abstraction for state machines, TTL checks, and retry logic.
 
-use std::sync::Mutex;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
@@ -114,6 +116,63 @@ impl Clock for FakeClock {
     }
 }
 
+/// Boxed future returned by [`Sleeper::sleep`].
+pub type SleepFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// Async delay abstraction enabling deterministic retry and backoff tests without wall-clock sleeps.
+pub trait Sleeper: Send + Sync {
+    /// Suspends execution for `duration` (or advances synthetic time in tests).
+    fn sleep<'a>(&'a self, duration: Duration) -> SleepFuture<'a>;
+}
+
+/// Production [`Sleeper`] backed by [`tokio::time::sleep`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokioSleeper;
+
+impl Sleeper for TokioSleeper {
+    fn sleep<'a>(&'a self, duration: Duration) -> SleepFuture<'a> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+/// Deterministic [`Sleeper`] for offline tests that advances a [`FakeClock`] immediately.
+#[derive(Debug)]
+pub struct FakeSleeper {
+    clock: Arc<FakeClock>,
+    recorded: Mutex<Vec<Duration>>,
+}
+
+impl FakeSleeper {
+    /// Creates a [`FakeSleeper`] wired to `clock`.
+    #[must_use]
+    pub fn new(clock: Arc<FakeClock>) -> Self {
+        Self {
+            clock,
+            recorded: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Returns all sleep durations requested so far in chronological order.
+    #[must_use]
+    pub fn recorded_sleeps(&self) -> Vec<Duration> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Sleeper for FakeSleeper {
+    fn sleep<'a>(&'a self, duration: Duration) -> SleepFuture<'a> {
+        self.clock.advance(duration);
+        self.recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(duration);
+        Box::pin(async {})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +202,21 @@ mod tests {
         let t1 = clock.now_monotonic();
         let t2 = clock.now_monotonic();
         assert!(t2 >= t1);
+    }
+
+    #[tokio::test]
+    async fn fake_sleeper_advances_clock_and_records_durations() {
+        let start: Timestamp = "2026-01-15T12:00:00Z".parse().unwrap();
+        let clock = Arc::new(FakeClock::new(start));
+        let sleeper = FakeSleeper::new(clock.clone());
+
+        sleeper.sleep(Duration::from_millis(250)).await;
+        sleeper.sleep(Duration::from_secs(3)).await;
+
+        assert_eq!(clock.now_monotonic(), Duration::from_millis(3250));
+        assert_eq!(
+            sleeper.recorded_sleeps(),
+            vec![Duration::from_millis(250), Duration::from_secs(3)]
+        );
     }
 }

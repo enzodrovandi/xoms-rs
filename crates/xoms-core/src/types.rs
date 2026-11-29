@@ -315,7 +315,7 @@ impl<T> BymaSettlementQuotes<T> {
 /// Product identifier sent on Primary / xOMS wire frames.
 ///
 /// Field declaration order is protocol-significant: `symbol` MUST serialize before `marketId`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ProductId {
     /// Instrument symbol (serialized first).
     pub symbol: String,

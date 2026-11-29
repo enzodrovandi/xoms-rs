@@ -1,5 +1,7 @@
 //! Exact `Decimal` parsing from `serde_json::value::RawValue` without `f64`.
 
+use std::str::FromStr;
+
 use rust_decimal::Decimal;
 use serde_json::value::RawValue;
 
@@ -63,10 +65,39 @@ pub(crate) fn parse_decimal_str(
     let parsed = if trimmed.contains(['e', 'E']) {
         Decimal::from_scientific(trimmed)
     } else {
-        Decimal::from_str_exact(trimmed)
+        match Decimal::from_str_exact(trimmed) {
+            Ok(dec) => Ok(dec),
+            Err(
+                rust_decimal::Error::Underflow
+                | rust_decimal::Error::ScaleExceedsMaximumPrecision(_),
+            ) => Decimal::from_str(trimmed),
+            Err(err) => Err(err),
+        }
     };
     parsed.map_err(|err| ProtocolError::InvalidDecimal {
         field,
         reason: err.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_high_precision_fractional_decimal_without_f64() {
+        // 30 fractional digits exceeds Decimal::from_str_exact (28 digits) and rounds in pure decimal.
+        let val = parse_decimal_str("EV", "12345.012345678901234567890123456789").unwrap();
+        assert!(val > Decimal::new(12345, 0));
+        assert!(val < Decimal::new(12346, 0));
+    }
+
+    #[test]
+    fn rejects_overflow_even_with_long_fractional_fallback() {
+        let err = parse_decimal_str("EV", "999999999999999999999999999999999").unwrap_err();
+        assert!(matches!(
+            err,
+            ProtocolError::InvalidDecimal { field: "EV", .. }
+        ));
+    }
 }

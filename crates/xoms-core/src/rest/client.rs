@@ -1,12 +1,11 @@
 //! High-level async REST client with 401 refresh, bounded retries, and injectable sleeper.
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::clock::{Clock, FakeClock, SystemClock};
+use crate::clock::{Clock, SystemClock};
+pub use crate::clock::{FakeSleeper, SleepFuture, Sleeper, TokioSleeper};
 use crate::config::XomsConfig;
 use crate::error::{ProtocolError, RestError};
 use crate::rest::auth::AuthManager;
@@ -14,63 +13,6 @@ use crate::rest::catalog::{InstrumentCatalog, INSTRUMENTS_ALL_PATH, INSTRUMENTS_
 use crate::rest::transport::{
     build_endpoint_url, HttpRequest, HttpTransport, HttpTransportError, ReqwestTransport,
 };
-
-/// Boxed future returned by [`Sleeper::sleep`].
-pub type SleepFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
-
-/// Async delay abstraction enabling deterministic retry tests without wall-clock sleeps.
-pub trait Sleeper: Send + Sync {
-    /// Suspends execution for `duration` (or advances synthetic time in tests).
-    fn sleep<'a>(&'a self, duration: Duration) -> SleepFuture<'a>;
-}
-
-/// Production [`Sleeper`] backed by [`tokio::time::sleep`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TokioSleeper;
-
-impl Sleeper for TokioSleeper {
-    fn sleep<'a>(&'a self, duration: Duration) -> SleepFuture<'a> {
-        Box::pin(tokio::time::sleep(duration))
-    }
-}
-
-/// Deterministic [`Sleeper`] for offline tests that advances a [`FakeClock`] immediately.
-#[derive(Debug)]
-pub struct FakeSleeper {
-    clock: Arc<FakeClock>,
-    recorded: StdMutex<Vec<Duration>>,
-}
-
-impl FakeSleeper {
-    /// Creates a [`FakeSleeper`] wired to `clock`.
-    #[must_use]
-    pub fn new(clock: Arc<FakeClock>) -> Self {
-        Self {
-            clock,
-            recorded: StdMutex::new(Vec::new()),
-        }
-    }
-
-    /// Returns all sleep durations requested so far in chronological order.
-    #[must_use]
-    pub fn recorded_sleeps(&self) -> Vec<Duration> {
-        self.recorded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-}
-
-impl Sleeper for FakeSleeper {
-    fn sleep<'a>(&'a self, duration: Duration) -> SleepFuture<'a> {
-        self.clock.advance(duration);
-        self.recorded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(duration);
-        Box::pin(async {})
-    }
-}
 
 /// Exponential backoff policy for transient REST failures (`429`, `5xx`, transport errors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,10 +254,12 @@ impl fmt::Debug for RestClient {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::Mutex as StdMutex;
 
     use jiff::Timestamp;
 
     use super::*;
+    use crate::clock::FakeClock;
     use crate::config::{Credentials, Environment};
     use crate::rest::transport::{HttpFuture, HttpResponse};
 

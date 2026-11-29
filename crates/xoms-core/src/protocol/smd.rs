@@ -1,9 +1,13 @@
 //! Strict-order `smd` (Subscribe Market Data) outbound frame serializer.
 
+use std::collections::HashSet;
+
 use serde::Serialize;
 
 use crate::error::ProtocolError;
-use crate::types::{MdEntry, ParsedSymbol, ProductId, INDEX_MD_ENTRIES, STANDARD_MD_ENTRIES};
+use crate::types::{
+    is_index_symbol, MdEntry, ParsedSymbol, ProductId, INDEX_MD_ENTRIES, STANDARD_MD_ENTRIES,
+};
 
 /// Outbound WebSocket `smd` subscription request.
 ///
@@ -51,6 +55,8 @@ impl SubscribeMarketData {
                 reason: "depth must be greater than zero".to_owned(),
             });
         }
+        let entries = dedup_preserve_order(entries);
+        let products = dedup_preserve_order(products);
         Ok(Self {
             msg_type: "smd",
             level,
@@ -90,8 +96,9 @@ impl SubscribeMarketData {
 
     /// Splits mixed symbols into standard and index subscriptions automatically.
     ///
-    /// Preserves input order inside each group and emits up to two frames: standard
-    /// symbols first (if any), followed by index symbols (if any).
+    /// Preserves first-seen input order inside each group, deduplicates repeated symbols,
+    /// and emits up to two frames: standard symbols first (if any), followed by index
+    /// symbols (if any).
     ///
     /// # Errors
     ///
@@ -101,15 +108,51 @@ impl SubscribeMarketData {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        let mut products = Vec::new();
+        for sym in symbols {
+            products.push(ParsedSymbol::parse(sym.as_ref())?.to_product_id());
+        }
+        Self::for_products(products)
+    }
+
+    /// Splits arbitrary [`ProductId`] items into level-1, depth-1 standard and index subscriptions.
+    ///
+    /// Accepts catalog wire symbols directly (including non-standard `MERV` instruments),
+    /// deduplicates repeated products while preserving first-seen order, and routes index
+    /// symbols to [`INDEX_MD_ENTRIES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::EmptySubscription`] if `products` yields zero instruments.
+    pub fn for_products<I>(products: I) -> Result<Vec<Self>, ProtocolError>
+    where
+        I: IntoIterator<Item = ProductId>,
+    {
+        Self::for_products_with_options(products, 1, Some(1))
+    }
+
+    /// Splits [`ProductId`] items into standard and index subscriptions with explicit `level` and `depth`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError`] if `products` is empty, `level` is outside `1..=5`, or
+    /// `depth` is `Some(0)`.
+    pub fn for_products_with_options<I>(
+        products: I,
+        level: u8,
+        depth: Option<u8>,
+    ) -> Result<Vec<Self>, ProtocolError>
+    where
+        I: IntoIterator<Item = ProductId>,
+    {
         let mut standard_products = Vec::new();
         let mut index_products = Vec::new();
 
-        for sym in symbols {
-            let parsed = ParsedSymbol::parse(sym.as_ref())?;
-            if parsed.is_index() {
-                index_products.push(parsed.to_product_id());
+        for product in dedup_preserve_order(products) {
+            if is_index_symbol(&product.symbol) {
+                index_products.push(product);
             } else {
-                standard_products.push(parsed.to_product_id());
+                standard_products.push(product);
             }
         }
 
@@ -122,16 +165,16 @@ impl SubscribeMarketData {
             frames.push(Self::new(
                 standard_products,
                 STANDARD_MD_ENTRIES.to_vec(),
-                1,
-                Some(1),
+                level,
+                depth,
             )?);
         }
         if !index_products.is_empty() {
             frames.push(Self::new(
                 index_products,
                 INDEX_MD_ENTRIES.to_vec(),
-                1,
-                Some(1),
+                level,
+                depth,
             )?);
         }
         Ok(frames)
@@ -180,6 +223,21 @@ where
         .into_iter()
         .map(|s| Ok(ParsedSymbol::parse(s.as_ref())?.to_product_id()))
         .collect()
+}
+
+fn dedup_preserve_order<T, I>(items: I) -> Vec<T>
+where
+    T: Eq + std::hash::Hash + Clone,
+    I: IntoIterator<Item = T>,
+{
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -280,5 +338,52 @@ mod tests {
             ),
             Err(ProtocolError::InvalidField { field: "depth", .. })
         ));
+    }
+
+    #[test]
+    fn deduplicates_products_and_entries_preserving_first_seen_order() {
+        let frame = SubscribeMarketData::new(
+            vec![
+                ProductId::rofx("SYNA").unwrap(),
+                ProductId::rofx("SYNB").unwrap(),
+                ProductId::rofx("SYNA").unwrap(),
+            ],
+            vec![MdEntry::Bi, MdEntry::Of, MdEntry::Bi],
+            1,
+            Some(1),
+        )
+        .unwrap();
+
+        assert_eq!(
+            frame
+                .products()
+                .iter()
+                .map(|p| p.symbol.as_str())
+                .collect::<Vec<_>>(),
+            vec!["SYNA", "SYNB"]
+        );
+        assert_eq!(frame.entries(), &[MdEntry::Bi, MdEntry::Of]);
+    }
+
+    #[test]
+    fn for_products_accepts_non_standard_merv_and_splits_indices() {
+        let frames = SubscribeMarketData::for_products([
+            ProductId::rofx("MERV - XMEV - SYNPESOS - 1D").unwrap(),
+            ProductId::rofx("DLR/SPOT").unwrap(),
+            ProductId::rofx("MERV - XMEV - SYNPESOS - 1D").unwrap(),
+        ])
+        .unwrap();
+
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            frames[0].products(),
+            &[ProductId::rofx("MERV - XMEV - SYNPESOS - 1D").unwrap()]
+        );
+        assert_eq!(frames[0].entries(), STANDARD_MD_ENTRIES);
+        assert_eq!(
+            frames[1].products(),
+            &[ProductId::rofx("DLR/SPOT").unwrap()]
+        );
+        assert_eq!(frames[1].entries(), INDEX_MD_ENTRIES);
     }
 }
