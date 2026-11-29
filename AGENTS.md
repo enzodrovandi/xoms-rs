@@ -30,7 +30,7 @@ cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo deny check
-uv sync --extra dev --no-install-project
+uv sync --group dev --no-install-project
 uv run --no-sync maturin develop --features testing
 uv run --no-sync ruff check . && uv run --no-sync ruff format --check . && uv run --no-sync mypy && uv run --no-sync pytest -q
 ./scripts/ci-local.sh

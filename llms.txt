@@ -47,7 +47,7 @@ Stages 0–4 (`xoms-core` domain, protocol, async REST client, stateful conflati
 ```bash
 cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo deny check
 cargo bench -p xoms-core --bench market_data_bench -- --warm-up-time 0.2 --measurement-time 0.5
-uv sync --extra dev && uv run ruff check . && uv run mypy && uv run pytest -q && uv run python examples/adapter_pattern.py
+uv sync --group dev --no-install-project && uv run --no-sync maturin develop --features testing && uv run --no-sync ruff check . && uv run --no-sync mypy && uv run --no-sync pytest -q && uv run --no-sync python examples/adapter_pattern.py
 uv run python benchmarks/bench_pyxoms.py
 uv run python benchmarks/compare_pure_python.py
 ./scripts/ci-local.sh

@@ -16,7 +16,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo deny check
 
 # Python checks (testing feature enables synthetic offline _testing module)
-uv sync --extra dev --no-install-project
+uv sync --group dev --no-install-project
 uv run --no-sync maturin develop --features testing
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .

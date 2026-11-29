@@ -2,12 +2,19 @@
 
 Cliente open source no oficial de datos de mercado (*Market Data*) compatible con endpoints de Primary API / xOMS, construido con un núcleo puro en Rust (`xoms-core`) y bindings ABI3 para Python (`pyxoms`).
 
-> [!IMPORTANT]
-> **Aviso Legal y de No Afiliación**: `xoms-rs` y `pyxoms` son proyectos independientes de código abierto **sin afiliación, respaldo ni patrocinio** de Primary S.A., A3 Mercados (Matba Rofex) ni BYMA.
+> **Importante — Aviso Legal y de No Afiliación**: `xoms-rs` y `pyxoms` son proyectos independientes de código abierto **sin afiliación, respaldo ni patrocinio** de Primary S.A., A3 Mercados (Matba Rofex) ni BYMA.
 >
 > - **Solo Market Data (`0.1.x`)**: El envío y ruteo de órdenes está omitido intencionalmente en el MVP.
 > - **Credenciales propias**: Cada usuario es responsable de cumplir con los términos de su broker/ALyC, las licencias de datos de los mercados y los requisitos de homologación de Primary.
 > - **Sin datos reales de mercado**: Está estrictamente prohibido incluir o pegar cotizaciones reales, catálogos, tokens o números de cuenta en el repositorio.
+
+## Instalación
+
+```bash
+pip install pyxoms
+# o con uv
+uv add pyxoms
+```
 
 ## Características principales
 
@@ -61,7 +68,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check
 
 # 2. Compilar la extensión de Python (con feature testing offline) y ejecutar validaciones
-uv sync --extra dev --no-install-project
+uv sync --group dev --no-install-project
 uv run --no-sync maturin develop --features testing
 uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
 uv run --no-sync mypy
@@ -84,7 +91,7 @@ uv run python examples/remarkets_smoke.py
 ### Compilar e instalar una wheel
 
 ```bash
-uv sync --extra dev
+uv sync --group dev
 uv run maturin build --release --out dist
 uv pip install dist/pyxoms-*.whl
 ```

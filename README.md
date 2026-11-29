@@ -2,12 +2,19 @@
 
 An unofficial, high-reliability market data client compatible with Primary API / xOMS endpoints, built with a pure Rust core (`xoms-core`) and ABI3 Python bindings (`pyxoms`).
 
-> [!IMPORTANT]
-> **Legal & Non-Affiliation Notice**: `xoms-rs` and `pyxoms` are independent open-source software projects with **no affiliation, endorsement, or sponsorship** from Primary S.A., A3 Mercados (Matba Rofex), or BYMA.
+> **Important — Legal & Non-Affiliation Notice**: `xoms-rs` and `pyxoms` are independent open-source software projects with **no affiliation, endorsement, or sponsorship** from Primary S.A., A3 Mercados (Matba Rofex), or BYMA.
 >
 > - **Market Data Only (`0.1.x`)**: Order routing is intentionally omitted in the MVP.
 > - **Bring Your Own Credentials**: Users are solely responsible for complying with their broker/ALyC terms, exchange market data licensing, and Primary homologation requirements.
 > - **Zero Real Market Data**: This repository strictly forbids committing or pasting real exchange quotes, catalogs, tokens, or account numbers.
+
+## Installation
+
+```bash
+pip install pyxoms
+# or with uv
+uv add pyxoms
+```
 
 ## Key Features
 
@@ -61,7 +68,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check
 
 # 2. Build the local Python extension (with offline testing feature) and run Python checks
-uv sync --extra dev --no-install-project
+uv sync --group dev --no-install-project
 uv run --no-sync maturin develop --features testing
 uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
 uv run --no-sync mypy
@@ -84,7 +91,7 @@ uv run python examples/remarkets_smoke.py
 ### Building a Wheel
 
 ```bash
-uv sync --extra dev
+uv sync --group dev
 uv run maturin build --release --out dist
 uv pip install dist/pyxoms-*.whl
 ```
@@ -108,7 +115,7 @@ Measured offline via `uv run python benchmarks/compare_pure_python.py` on Linux 
 | `crates/pyxoms` | Thin PyO3 ABI3 (`>=3.12`) FFI layer releasing the GIL | Rust (`pyo3`) + `maturin` |
 | `python/pyxoms` | Typed Python package with PEP 561 `.pyi` stubs | Python >= 3.12 |
 
-See [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) for the rationale behind the workspace split, TLS backend, and financial precision choices.
+See [ADR 0001](https://github.com/enzodrovandi/xoms-rs/blob/main/docs/adr/0001-mvp-scope-and-stack.md) for the rationale behind the workspace split, TLS backend, and financial precision choices.
 
 ### Environment Profiles & Stream Scope
 
@@ -128,13 +135,13 @@ See [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) for the rationale behind th
 
 If you are using an AI coding agent to integrate `xoms-rs` or `pyxoms` into another repository:
 
-- Read [llms.txt](llms.txt) for a concise machine-oriented contract of public APIs and invariants.
-- Copy [skills/xoms-integration/SKILL.md](skills/xoms-integration/SKILL.md) into your host repo's `.agents/skills/` directory.
-- Follow [examples/adapter_pattern.py](examples/adapter_pattern.py) to wrap `pyxoms` behind your own port/protocol.
-- For contributors working inside this repo, read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+- Read [llms.txt](https://github.com/enzodrovandi/xoms-rs/blob/main/llms.txt) for a concise machine-oriented contract of public APIs and invariants.
+- Copy [skills/xoms-integration/SKILL.md](https://github.com/enzodrovandi/xoms-rs/blob/main/skills/xoms-integration/SKILL.md) into your host repo's `.agents/skills/` directory.
+- Follow [examples/adapter_pattern.py](https://github.com/enzodrovandi/xoms-rs/blob/main/examples/adapter_pattern.py) to wrap `pyxoms` behind your own port/protocol.
+- For contributors working inside this repo, read [AGENTS.md](https://github.com/enzodrovandi/xoms-rs/blob/main/AGENTS.md) and [CONTRIBUTING.md](https://github.com/enzodrovandi/xoms-rs/blob/main/CONTRIBUTING.md).
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+Dual-licensed under **MIT OR Apache-2.0** ([LICENSE-MIT](https://github.com/enzodrovandi/xoms-rs/blob/main/LICENSE-MIT), [LICENSE-APACHE](https://github.com/enzodrovandi/xoms-rs/blob/main/LICENSE-APACHE)).
 
-*Documentación en español disponible en [README.es.md](README.es.md).*
+*Documentación en español disponible en [README.es.md](https://github.com/enzodrovandi/xoms-rs/blob/main/README.es.md).*

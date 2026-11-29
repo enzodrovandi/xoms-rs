@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed & Hardened
+- Added `[profile.release]` (`strip = true`, `lto = "thin"`, `codegen-units = 1`, keeping default unwind panics) in `Cargo.toml` to slim production wheels.
+- Adopted PEP 639 (`license = "MIT OR Apache-2.0"`, `license-files`) and PEP 735 (`[dependency-groups] dev`) in `pyproject.toml`.
+- Hardened `.github/workflows/ci.yml` and `.github/workflows/release.yml`: pinned all GitHub Actions by commit SHA, added `persist-credentials: false`, removed `sccache` from release builds, gated PyPI/TestPyPI publishing on reusable `ci.yml` (`workflow_call`) and tag-vs-version verification (`verify-version`).
+- Converted relative `README.md` links to absolute GitHub URLs and replaced GitHub-only `[!IMPORTANT]` alerts with standard Markdown blockquotes for clean PyPI rendering.
+
 ## [0.1.2] - 2026-11-29
 
 ### Fixed

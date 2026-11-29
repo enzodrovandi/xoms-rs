@@ -48,7 +48,7 @@ echo "ci-local: ${sha:0:7} · building production & testing abi3-py312 wheels"
 if ! (
     cd "$work/src" &&
         UV_PROJECT_ENVIRONMENT="$work/build-venv" UV_PYTHON=3.14 \
-            uv sync --quiet --extra dev --no-install-project &&
+            uv sync --quiet --group dev --no-install-project &&
         UV_PROJECT_ENVIRONMENT="$work/build-venv" UV_PYTHON=3.14 \
             uv run --no-sync maturin build --release --out "$work/wheels-prod" &&
         uv venv --quiet --python 3.14 "$work/venv-prod" &&
