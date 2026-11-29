@@ -6,10 +6,10 @@ use pyo3::prelude::*;
 
 use xoms_core::clock::{Clock, Sleeper, SystemClock, TokioSleeper};
 use xoms_core::rest::{AuthManager, HttpTransport, ReqwestTransport, RestClient};
-use xoms_core::types::{ParsedSymbol as CoreParsedSymbol, ProductId as CoreProductId};
-use xoms_core::ws::WsTransport;
+use xoms_core::types::ProductId as CoreProductId;
 
-use crate::errors::{protocol_err, rest_err};
+use crate::convert::parse_symbol_products;
+use crate::errors::rest_err;
 use crate::runtime::spawn_lazy_coro;
 use crate::stream::{MarketDataStream, StreamFactory};
 use crate::types::{InstrumentCatalog, ProductId, RetryPolicy, WsConfig, XomsConfig};
@@ -28,26 +28,22 @@ pub struct MarketDataClient {
     retry_policy: RetryPolicy,
     auth: Arc<AuthManager>,
     rest: RestClient,
-    ws_transport: Option<Arc<dyn WsTransport>>,
-    clock: Arc<dyn Clock>,
-    sleeper: Arc<dyn Sleeper>,
 }
 
 impl MarketDataClient {
-    pub(crate) fn from_custom(
+    pub(crate) fn from_http_transport(
         config: XomsConfig,
         ws_config: WsConfig,
         retry_policy: RetryPolicy,
         http_transport: Arc<dyn HttpTransport>,
-        ws_transport: Option<Arc<dyn WsTransport>>,
-        clock: Arc<dyn Clock>,
-        sleeper: Arc<dyn Sleeper>,
     ) -> Self {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+        let sleeper: Arc<dyn Sleeper> = Arc::new(TokioSleeper);
         let rest = RestClient::with_components(
             config.as_core().clone(),
             http_transport,
-            Arc::clone(&clock),
-            Arc::clone(&sleeper),
+            clock,
+            sleeper,
             retry_policy.as_core(),
         );
         let auth = Arc::clone(rest.auth());
@@ -57,9 +53,6 @@ impl MarketDataClient {
             retry_policy,
             auth,
             rest,
-            ws_transport,
-            clock,
-            sleeper,
         }
     }
 
@@ -96,8 +89,6 @@ impl MarketDataClient {
                     path: "/rest".to_owned(),
                 })
             })?);
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
-        let sleeper: Arc<dyn Sleeper> = Arc::new(TokioSleeper);
         let resolved_ws = ws_config
             .cloned()
             .unwrap_or_else(|| WsConfig::from(xoms_core::ws::WsConfig::default()));
@@ -105,14 +96,11 @@ impl MarketDataClient {
             .cloned()
             .unwrap_or_else(|| RetryPolicy::from(xoms_core::rest::RetryPolicy::default()));
 
-        Ok(Self::from_custom(
+        Ok(Self::from_http_transport(
             config.clone(),
             resolved_ws,
             resolved_retry,
             transport,
-            None,
-            clock,
-            sleeper,
         ))
     }
 
@@ -136,16 +124,10 @@ impl MarketDataClient {
         products: Option<Vec<Py<ProductId>>>,
         ws_config: Option<&WsConfig>,
     ) -> PyResult<MarketDataStream> {
-        let mut initial_products: Vec<CoreProductId> = Vec::new();
-        if let Some(syms) = symbols {
-            for sym in syms {
-                initial_products.push(
-                    CoreParsedSymbol::parse(&sym)
-                        .map_err(protocol_err)?
-                        .to_product_id(),
-                );
-            }
-        }
+        let mut initial_products: Vec<CoreProductId> = match symbols {
+            Some(syms) => parse_symbol_products(&syms)?,
+            None => Vec::new(),
+        };
         if let Some(prods) = products {
             for prod in prods {
                 initial_products.push(prod.borrow(py).as_core().clone());
@@ -157,20 +139,10 @@ impl MarketDataClient {
             .unwrap_or_else(|| self.ws_config.clone())
             .to_core();
 
-        let factory = match &self.ws_transport {
-            Some(transport) => StreamFactory::Custom {
-                config: self.config.as_core().clone(),
-                ws_config: core_ws_config,
-                auth: Arc::clone(&self.auth),
-                transport: Arc::clone(transport),
-                clock: Arc::clone(&self.clock),
-                sleeper: Arc::clone(&self.sleeper),
-            },
-            None => StreamFactory::Production {
-                config: self.config.as_core().clone(),
-                ws_config: core_ws_config,
-                auth: Arc::clone(&self.auth),
-            },
+        let factory = StreamFactory::Production {
+            config: self.config.as_core().clone(),
+            ws_config: core_ws_config,
+            auth: Arc::clone(&self.auth),
         };
 
         Ok(MarketDataStream::from_factory(factory, initial_products))

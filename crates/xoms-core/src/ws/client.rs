@@ -195,43 +195,7 @@ impl WsClient {
     ///
     /// Returns [`WsError`] if the engine enters a terminal failure state.
     pub async fn next_event(&mut self) -> Result<Option<WsNotification>, WsError> {
-        loop {
-            if let Some(notif) = self.pop_pending_notification() {
-                return notif;
-            }
-
-            match self.engine.state().clone() {
-                WsState::Closed => return Ok(None),
-                WsState::Failed(WsFailureReason::AuthUnauthorized) => {
-                    return Err(WsError::Auth(AuthError::Unauthorized));
-                }
-                WsState::Failed(WsFailureReason::ReconnectExhausted { attempts }) => {
-                    return Err(WsError::ReconnectExhausted { attempts });
-                }
-                WsState::Disconnected => {
-                    let step = self
-                        .engine
-                        .handle_event(WsEvent::Start, self.clock.now_monotonic());
-                    self.process_step_output(step).await?;
-                }
-                WsState::BackoffWaiting { delay, .. } => {
-                    let wait = self.pending_reconnect.take().unwrap_or(delay);
-                    self.sleeper.sleep(wait).await;
-                    let step = self
-                        .engine
-                        .handle_event(WsEvent::BackoffElapsed, self.clock.now_monotonic());
-                    self.process_step_output(step).await?;
-                }
-                WsState::Authenticating | WsState::Connecting => {
-                    return Err(WsError::Config(
-                        "unexpected intermediate WebSocket state during next_event".to_owned(),
-                    ));
-                }
-                WsState::Connected => {
-                    self.step_connected().await?;
-                }
-            }
-        }
+        self.drive_next_event(None).await
     }
 
     /// Cancel-safe variant of [`Self::next_event`] that races external [`WsControl`] commands
@@ -245,13 +209,20 @@ impl WsClient {
         &mut self,
         control_rx: &mut mpsc::Receiver<WsControl>,
     ) -> Result<Option<WsNotification>, WsError> {
-        let mut control_closed = false;
+        self.drive_next_event(Some(control_rx)).await
+    }
+
+    async fn drive_next_event(
+        &mut self,
+        mut control_rx: Option<&mut mpsc::Receiver<WsControl>>,
+    ) -> Result<Option<WsNotification>, WsError> {
+        let mut control_closed = control_rx.is_none();
         loop {
             if let Some(notif) = self.pop_pending_notification() {
                 return notif;
             }
 
-            self.drain_control_queue(control_rx, &mut control_closed)
+            self.drain_control_queue(&mut control_rx, &mut control_closed)
                 .await?;
 
             if let Some(notif) = self.pop_pending_notification() {
@@ -273,54 +244,64 @@ impl WsClient {
                     self.process_step_output(step).await?;
                 }
                 WsState::BackoffWaiting { delay, .. } => {
-                    let wait = self.pending_reconnect.take().unwrap_or(delay);
-                    let wait_start = self.clock.now_monotonic();
-
-                    enum BackoffAction {
-                        Control(Option<WsControl>),
-                        Elapsed,
-                    }
-
-                    let action = tokio::select! {
-                        biased;
-                        cmd = control_rx.recv(), if !control_closed => BackoffAction::Control(cmd),
-                        () = self.sleeper.sleep(wait) => BackoffAction::Elapsed,
-                    };
-
-                    match action {
-                        BackoffAction::Control(Some(WsControl::Shutdown)) => {
-                            self.shutdown().await;
-                        }
-                        BackoffAction::Control(Some(WsControl::Subscribe(products))) => {
-                            let elapsed = self.clock.now_monotonic().saturating_sub(wait_start);
-                            self.pending_reconnect = Some(wait.saturating_sub(elapsed));
-                            self.subscribe_products(products).await?;
-                        }
-                        BackoffAction::Control(None) => {
-                            let elapsed = self.clock.now_monotonic().saturating_sub(wait_start);
-                            self.pending_reconnect = Some(wait.saturating_sub(elapsed));
-                            control_closed = true;
-                        }
-                        BackoffAction::Elapsed => {
-                            let step = self
-                                .engine
-                                .handle_event(WsEvent::BackoffElapsed, self.clock.now_monotonic());
-                            self.process_step_output(step).await?;
-                        }
-                    }
+                    self.step_backoff(delay, &mut control_rx, &mut control_closed)
+                        .await?;
                 }
                 WsState::Authenticating | WsState::Connecting => {
                     return Err(WsError::Config(
-                        "unexpected intermediate WebSocket state during next_event_with_control"
-                            .to_owned(),
+                        "unexpected intermediate WebSocket state during event loop".to_owned(),
                     ));
                 }
                 WsState::Connected => {
-                    self.step_connected_with_control(control_rx, &mut control_closed)
+                    self.step_connected(&mut control_rx, &mut control_closed)
                         .await?;
                 }
             }
         }
+    }
+
+    async fn step_backoff(
+        &mut self,
+        delay: Duration,
+        control_rx: &mut Option<&mut mpsc::Receiver<WsControl>>,
+        control_closed: &mut bool,
+    ) -> Result<(), WsError> {
+        let wait = self.pending_reconnect.take().unwrap_or(delay);
+        let wait_start = self.clock.now_monotonic();
+
+        enum BackoffAction {
+            Control(Option<WsControl>),
+            Elapsed,
+        }
+
+        let action = tokio::select! {
+            biased;
+            cmd = recv_optional_control(control_rx), if !*control_closed => BackoffAction::Control(cmd),
+            () = self.sleeper.sleep(wait) => BackoffAction::Elapsed,
+        };
+
+        match action {
+            BackoffAction::Control(Some(WsControl::Shutdown)) => {
+                self.shutdown().await;
+            }
+            BackoffAction::Control(Some(WsControl::Subscribe(products))) => {
+                let elapsed = self.clock.now_monotonic().saturating_sub(wait_start);
+                self.pending_reconnect = Some(wait.saturating_sub(elapsed));
+                self.subscribe_products(products).await?;
+            }
+            BackoffAction::Control(None) => {
+                let elapsed = self.clock.now_monotonic().saturating_sub(wait_start);
+                self.pending_reconnect = Some(wait.saturating_sub(elapsed));
+                *control_closed = true;
+            }
+            BackoffAction::Elapsed => {
+                let step = self
+                    .engine
+                    .handle_event(WsEvent::BackoffElapsed, self.clock.now_monotonic());
+                self.process_step_output(step).await?;
+            }
+        }
+        Ok(())
     }
 
     fn pop_pending_notification(&mut self) -> Option<Result<Option<WsNotification>, WsError>> {
@@ -334,14 +315,18 @@ impl WsClient {
 
     async fn drain_control_queue(
         &mut self,
-        control_rx: &mut mpsc::Receiver<WsControl>,
+        control_rx: &mut Option<&mut mpsc::Receiver<WsControl>>,
         control_closed: &mut bool,
     ) -> Result<(), WsError> {
         if *control_closed {
             return Ok(());
         }
+        let Some(rx) = control_rx.as_deref_mut() else {
+            *control_closed = true;
+            return Ok(());
+        };
         loop {
-            match control_rx.try_recv() {
+            match rx.try_recv() {
                 Ok(WsControl::Shutdown) => {
                     self.shutdown().await;
                     break;
@@ -417,28 +402,9 @@ impl WsClient {
         }
     }
 
-    async fn step_connected(&mut self) -> Result<(), WsError> {
-        let next_tick_in = self
-            .engine
-            .next_timer_delay(self.clock.now_monotonic())
-            .unwrap_or(self.engine.config().heartbeat_interval);
-
-        let Some(conn) = self.connection.as_mut() else {
-            return self.handle_missing_connection().await;
-        };
-
-        let action = tokio::select! {
-            biased;
-            res = conn.next_message() => ConnectedAction::Message(res),
-            () = self.sleeper.sleep(next_tick_in) => ConnectedAction::TimerTick,
-        };
-
-        self.handle_connected_action(action).await
-    }
-
-    async fn step_connected_with_control(
+    async fn step_connected(
         &mut self,
-        control_rx: &mut mpsc::Receiver<WsControl>,
+        control_rx: &mut Option<&mut mpsc::Receiver<WsControl>>,
         control_closed: &mut bool,
     ) -> Result<(), WsError> {
         let next_tick_in = self
@@ -457,9 +423,13 @@ impl WsClient {
 
         let action = tokio::select! {
             biased;
-            cmd = control_rx.recv(), if !*control_closed => ConnectedControlAction::Control(cmd),
+            cmd = recv_optional_control(control_rx), if !*control_closed => {
+                ConnectedControlAction::Control(cmd)
+            }
             res = conn.next_message() => ConnectedControlAction::Inner(ConnectedAction::Message(res)),
-            () = self.sleeper.sleep(next_tick_in) => ConnectedControlAction::Inner(ConnectedAction::TimerTick),
+            () = self.sleeper.sleep(next_tick_in) => {
+                ConnectedControlAction::Inner(ConnectedAction::TimerTick)
+            }
         };
 
         match action {
@@ -645,6 +615,15 @@ impl fmt::Debug for WsClient {
             .field("engine", &self.engine)
             .field("has_connection", &self.connection.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+async fn recv_optional_control(
+    control_rx: &mut Option<&mut mpsc::Receiver<WsControl>>,
+) -> Option<WsControl> {
+    match control_rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 

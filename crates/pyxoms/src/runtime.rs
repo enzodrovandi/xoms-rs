@@ -9,7 +9,7 @@ use pyo3::sync::PyOnceLock;
 use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
 
-static TOKIO_RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static TOKIO_RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 static DRIVE_LAZY_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static RESOLVE_FUTURE_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
@@ -17,18 +17,15 @@ type StarterFn = Box<dyn FnOnce(Py<PyAny>, Py<PyAny>, Py<PyAny>) -> AbortHandle 
 
 /// Returns the shared process-wide Tokio runtime used by `pyxoms` async operations.
 pub fn tokio_runtime() -> PyResult<&'static Runtime> {
-    if let Some(rt) = TOKIO_RUNTIME.get() {
-        return Ok(rt);
-    }
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("pyxoms-tokio")
-        .build()
-        .map_err(|err| PyRuntimeError::new_err(format!("failed to start Tokio runtime: {err}")))?;
-    let _ = TOKIO_RUNTIME.set(rt);
-    TOKIO_RUNTIME
-        .get()
-        .ok_or_else(|| PyRuntimeError::new_err("Tokio runtime initialization failed"))
+    let init = TOKIO_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("pyxoms-tokio")
+            .build()
+            .map_err(|err| format!("failed to start Tokio runtime: {err}"))
+    });
+    init.as_ref()
+        .map_err(|msg| PyRuntimeError::new_err(msg.clone()))
 }
 
 fn drive_lazy_fn(py: Python<'_>) -> PyResult<&Py<PyAny>> {

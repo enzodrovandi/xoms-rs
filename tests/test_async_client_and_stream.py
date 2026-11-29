@@ -254,3 +254,40 @@ def test_stream_burst_conflation_pruning_and_reconnect() -> None:
         assert dyn_stream.is_closed is True
 
     asyncio.run(run())
+
+
+def test_unawaited_stream_coroutines_have_no_eager_side_effects() -> None:
+    async def run() -> None:
+        hold_gate = _testing.SyntheticGate()
+        stream = _testing.create_synthetic_stream(
+            [_md_frame("SYNA", "10.0")],
+            symbols=["SYNA"],
+            hold_open_gate=hold_gate,
+        )
+
+        # Creating and closing start() without awaiting must NOT spawn the actor.
+        start_coro = stream.start()
+        start_coro.close()
+        await asyncio.sleep(0)
+        assert stream.stats().state == "disconnected"
+        assert stream.stats().connections_established == 0
+
+        await stream.start()
+        assert stream.stats().state == "connected"
+
+        # Creating and closing close() without awaiting must NOT shut down the actor.
+        close_coro = stream.close()
+        close_coro.close()
+        await asyncio.sleep(0)
+        assert stream.is_closed is False
+
+        batch = await stream.wait_dirty(timeout_ms=2_000)
+        assert len(batch) == 1
+        assert batch[0].best_bid is not None
+        assert batch[0].best_bid.price == Decimal("10.0")
+
+        hold_gate.release()
+        await stream.close()
+        assert stream.is_closed is True
+
+    asyncio.run(run())

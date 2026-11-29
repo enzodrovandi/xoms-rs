@@ -1269,22 +1269,15 @@ impl Conflator {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let quotes = guard.byma_settlements(ticker);
-        BymaSettlementQuotes::from_core_refs(py, &quotes, |py, quote| {
-            Ok(Py::new(py, ConflatedQuote::from((*quote).clone()))?.into_any())
-        })
+        conflator_byma_settlements(py, &guard, ticker)
     }
 
     fn caucion_curve(&self, py: Python<'_>, currency: &str) -> PyResult<CaucionCurve> {
-        let cur = parse_caucion_currency(currency)?;
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let curve = guard.caucion_curve(cur);
-        CaucionCurve::from_core_refs(py, &curve, |py, quote| {
-            Ok(Py::new(py, ConflatedQuote::from((*quote).clone()))?.into_any())
-        })
+        conflator_caucion_curve(py, &guard, currency)
     }
 
     #[getter]
@@ -1353,4 +1346,29 @@ impl Conflator {
             guard.total_ingested()
         )
     }
+}
+
+/// Converts BYMA settlement quotes from a [`CoreConflator`] into a Python [`BymaSettlementQuotes`].
+pub(crate) fn conflator_byma_settlements(
+    py: Python<'_>,
+    conflator: &CoreConflator,
+    ticker: &str,
+) -> PyResult<BymaSettlementQuotes> {
+    let quotes = conflator.byma_settlements(ticker);
+    BymaSettlementQuotes::from_core_refs(py, &quotes, |py, quote| {
+        Ok(Py::new(py, ConflatedQuote::from((*quote).clone()))?.into_any())
+    })
+}
+
+/// Converts a caucion term curve from a [`CoreConflator`] into a Python [`CaucionCurve`].
+pub(crate) fn conflator_caucion_curve(
+    py: Python<'_>,
+    conflator: &CoreConflator,
+    currency: &str,
+) -> PyResult<CaucionCurve> {
+    let cur = parse_caucion_currency(currency)?;
+    let curve = conflator.caucion_curve(cur);
+    CaucionCurve::from_core_refs(py, &curve, |py, quote| {
+        Ok(Py::new(py, ConflatedQuote::from((*quote).clone()))?.into_any())
+    })
 }

@@ -16,11 +16,11 @@ use xoms_core::rest::{
     AuthManager, HttpFuture, HttpRequest, HttpResponse, HttpTransport, HttpTransportError,
     AUTH_TOKEN_PATH, INSTRUMENTS_ALL_PATH, INSTRUMENTS_DETAILS_PATH,
 };
-use xoms_core::types::ParsedSymbol as CoreParsedSymbol;
 use xoms_core::ws::{WsConnection, WsFuture, WsMessage, WsTransport, WsTransportError};
 
 use crate::client::MarketDataClient;
-use crate::errors::{config_err, protocol_err};
+use crate::convert::parse_symbol_products;
+use crate::errors::config_err;
 use crate::stream::{MarketDataStream, StreamFactory};
 use crate::types::{RetryPolicy, WsConfig, XomsConfig};
 
@@ -174,7 +174,11 @@ struct GatedWsTransport {
 
 impl WsTransport for GatedWsTransport {
     fn connect<'a>(&'a self, _url: Url, _token: AuthToken) -> WsFuture<'a, Box<dyn WsConnection>> {
-        let next = self.conns.lock().unwrap().pop_front();
+        let next = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front();
         Box::pin(async move {
             let Some(spec) = next else {
                 return Err(WsTransportError::Connect);
@@ -222,16 +226,14 @@ fn create_synthetic_client(
         details_json,
         wait_gate: wait_gate.map(|g| Arc::clone(&g.inner)),
     });
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
-    let sleeper: Arc<dyn Sleeper> = Arc::new(TokioSleeper);
     let ws_cfg = WsConfig::from(xoms_core::ws::WsConfig::default());
     let retry = RetryPolicy::from(xoms_core::rest::RetryPolicy {
         max_retries,
         ..xoms_core::rest::RetryPolicy::default()
     });
 
-    Ok(MarketDataClient::from_custom(
-        py_cfg, ws_cfg, retry, http, None, clock, sleeper,
+    Ok(MarketDataClient::from_http_transport(
+        py_cfg, ws_cfg, retry, http,
     ))
 }
 
@@ -267,16 +269,10 @@ fn create_synthetic_stream(
     let sleeper: Arc<dyn Sleeper> = Arc::new(TokioSleeper);
     let auth = Arc::new(AuthManager::new(config.clone(), http, Arc::clone(&clock)));
 
-    let mut initial_products = Vec::new();
-    if let Some(syms) = symbols {
-        for sym in syms {
-            initial_products.push(
-                CoreParsedSymbol::parse(&sym)
-                    .map_err(protocol_err)?
-                    .to_product_id(),
-            );
-        }
-    }
+    let initial_products = match symbols {
+        Some(syms) => parse_symbol_products(&syms)?,
+        None => Vec::new(),
+    };
 
     let mut conns = VecDeque::new();
     let wait_before = wait_gate_before_frames.map(|g| Arc::clone(&g.inner));

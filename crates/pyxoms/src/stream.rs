@@ -11,20 +11,21 @@ use tokio::task::JoinHandle;
 
 use xoms_core::clock::{Clock, Sleeper};
 use xoms_core::config::XomsConfig as CoreXomsConfig;
-use xoms_core::conflation::Conflator as CoreConflator;
+use xoms_core::conflation::{ConflatedQuote as CoreConflatedQuote, Conflator as CoreConflator};
 use xoms_core::error::WsError as CoreWsError;
 use xoms_core::rest::AuthManager;
-use xoms_core::types::{ParsedSymbol as CoreParsedSymbol, ProductId as CoreProductId};
+use xoms_core::types::ProductId as CoreProductId;
 use xoms_core::ws::{
     WsClient, WsConfig as CoreWsConfig, WsControl, WsNotification, WsState, WsStats as CoreWsStats,
     WsTransport,
 };
 
-use crate::convert::parse_caucion_currency;
-use crate::errors::{protocol_err, ws_err};
+use crate::convert::parse_symbol_products;
+use crate::errors::ws_err;
 use crate::runtime::{spawn_lazy_coro, tokio_runtime};
 use crate::types::{
-    BymaSettlementQuotes, CaucionCurve, ConflatedQuote, ProductId, StreamEvent, WsStats,
+    conflator_byma_settlements, conflator_caucion_curve, BymaSettlementQuotes, CaucionCurve,
+    ConflatedQuote, ProductId, StreamEvent, WsStats,
 };
 
 const MAX_STREAM_EVENTS: usize = 256;
@@ -138,7 +139,7 @@ pub struct MarketDataStream {
     shared: Arc<RwLock<SharedStreamState>>,
     version_tx: Arc<watch::Sender<u64>>,
     ready_tx: Arc<watch::Sender<ReadyState>>,
-    actor: Mutex<ActorSlot>,
+    actor: Arc<Mutex<ActorSlot>>,
 }
 
 impl MarketDataStream {
@@ -152,62 +153,13 @@ impl MarketDataStream {
             shared: Arc::new(RwLock::new(SharedStreamState::default())),
             version_tx: Arc::new(version_tx),
             ready_tx: Arc::new(ready_tx),
-            actor: Mutex::new(ActorSlot::NotStarted(Some(Box::new(PendingStart {
-                factory,
-                initial_products,
-            })))),
+            actor: Arc::new(Mutex::new(ActorSlot::NotStarted(Some(Box::new(
+                PendingStart {
+                    factory,
+                    initial_products,
+                },
+            ))))),
         }
-    }
-
-    fn ensure_started(&self) -> Result<watch::Receiver<ReadyState>, CoreWsError> {
-        let mut guard = self
-            .actor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &mut *guard {
-            ActorSlot::Running { .. } => Ok(self.ready_tx.subscribe()),
-            ActorSlot::Closed => {
-                let shared = self
-                    .shared
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(err) = &shared.fatal_error {
-                    Err(err.clone())
-                } else {
-                    Err(CoreWsError::Closed)
-                }
-            }
-            ActorSlot::NotStarted(slot) => {
-                let pending = slot.take().ok_or(CoreWsError::Closed)?;
-                let rt = tokio_runtime().map_err(|err| CoreWsError::Config(err.to_string()))?;
-                let client = pending.factory.build()?;
-                let initial_products = pending.initial_products;
-                let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
-                let shared = Arc::clone(&self.shared);
-                let version_tx = Arc::clone(&self.version_tx);
-                let ready_tx = Arc::clone(&self.ready_tx);
-                let ready_rx = self.ready_tx.subscribe();
-
-                let handle = rt.spawn(run_stream_actor(
-                    client_wrapper_init(client, initial_products),
-                    control_rx,
-                    shared,
-                    version_tx,
-                    ready_tx,
-                ));
-                *guard = ActorSlot::Running { control_tx, handle };
-                Ok(ready_rx)
-            }
-        }
-    }
-
-    fn start_coro(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let ready_rx = self.ensure_started().map_err(ws_err)?;
-        spawn_lazy_coro(
-            py,
-            async move { await_ready(ready_rx).await.map_err(ws_err) },
-            |py, ()| Ok(py.None()),
-        )
     }
 
     fn subscribe_products_inner(
@@ -215,99 +167,44 @@ impl MarketDataStream {
         py: Python<'_>,
         products: Vec<CoreProductId>,
     ) -> PyResult<Py<PyAny>> {
-        let pending_send = {
-            let mut guard = self
-                .actor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match &mut *guard {
-                ActorSlot::NotStarted(Some(pending)) => {
-                    pending.initial_products.extend(products);
-                    None
-                }
-                ActorSlot::NotStarted(None) | ActorSlot::Closed => {
-                    return Err(ws_err(CoreWsError::Closed));
-                }
-                ActorSlot::Running { control_tx, .. } => Some((control_tx.clone(), products)),
-            }
-        };
-
+        let actor = Arc::clone(&self.actor);
         let shared = Arc::clone(&self.shared);
         spawn_lazy_coro(
             py,
             async move {
-                if let Some((tx, products)) = pending_send {
-                    if tx.send(WsControl::Subscribe(products)).await.is_err() {
-                        let guard = shared
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if let Some(err) = &guard.fatal_error {
-                            return Err(ws_err(err.clone()));
+                let control_tx = {
+                    let mut guard = actor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match &mut *guard {
+                        ActorSlot::NotStarted(Some(pending)) => {
+                            pending.initial_products.extend(products);
+                            return Ok(());
                         }
-                        return Err(ws_err(CoreWsError::Closed));
+                        ActorSlot::NotStarted(None) | ActorSlot::Closed => {
+                            return Err(ws_err(CoreWsError::Closed));
+                        }
+                        ActorSlot::Running { control_tx, .. } => control_tx.clone(),
                     }
-                }
-                Ok(())
-            },
-            |py, ()| Ok(py.None()),
-        )
-    }
+                };
 
-    fn close_coro(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let close_fut = self.begin_close();
-        spawn_lazy_coro(
-            py,
-            async move {
-                close_fut.await;
-                Ok(())
-            },
-            |py, ()| Ok(py.None()),
-        )
-    }
-
-    fn begin_close(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let taken = {
-            let mut guard = self
-                .actor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match std::mem::replace(&mut *guard, ActorSlot::Closed) {
-                ActorSlot::Running { control_tx, handle } => Some((control_tx, handle)),
-                ActorSlot::NotStarted(_) | ActorSlot::Closed => None,
-            }
-        };
-
-        let shared = Arc::clone(&self.shared);
-        let version_tx = Arc::clone(&self.version_tx);
-        let ready_tx = Arc::clone(&self.ready_tx);
-
-        async move {
-            if let Some((control_tx, mut handle)) = taken {
-                let _ = control_tx.send(WsControl::Shutdown).await;
-                if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut handle)
+                if control_tx
+                    .send(WsControl::Subscribe(products))
                     .await
                     .is_err()
                 {
-                    handle.abort();
+                    let guard = shared
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(err) = &guard.fatal_error {
+                        return Err(ws_err(err.clone()));
+                    }
+                    return Err(ws_err(CoreWsError::Closed));
                 }
-            }
-            {
-                let mut guard = shared
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.closed = true;
-                guard.state = WsState::Closed;
-            }
-            ready_tx.send_if_modified(|state| {
-                if matches!(state, ReadyState::Pending) {
-                    *state = ReadyState::Closed;
-                    true
-                } else {
-                    false
-                }
-            });
-            bump_version(&version_tx);
-        }
+                Ok(())
+            },
+            |py, ()| Ok(py.None()),
+        )
     }
 }
 
@@ -326,18 +223,23 @@ impl Drop for MarketDataStream {
 #[pymethods]
 impl MarketDataStream {
     fn start(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.start_coro(py)
+        let actor = Arc::clone(&self.actor);
+        let shared = Arc::clone(&self.shared);
+        let version_tx = Arc::clone(&self.version_tx);
+        let ready_tx = Arc::clone(&self.ready_tx);
+        spawn_lazy_coro(
+            py,
+            async move {
+                start_actor(&actor, &shared, &version_tx, &ready_tx)
+                    .await
+                    .map_err(ws_err)
+            },
+            |py, ()| Ok(py.None()),
+        )
     }
 
     fn subscribe(&self, py: Python<'_>, symbols: Vec<String>) -> PyResult<Py<PyAny>> {
-        let mut products = Vec::with_capacity(symbols.len());
-        for sym in &symbols {
-            products.push(
-                CoreParsedSymbol::parse(sym)
-                    .map_err(protocol_err)?
-                    .to_product_id(),
-            );
-        }
+        let products = parse_symbol_products(&symbols)?;
         self.subscribe_products_inner(py, products)
     }
 
@@ -360,12 +262,8 @@ impl MarketDataStream {
         let timeout = timeout_ms.map(Duration::from_millis);
         spawn_lazy_coro(
             py,
-            async move { wait_dirty_impl(shared, version_rx, timeout).await },
-            |py, quotes| {
-                let py_quotes: Vec<ConflatedQuote> =
-                    quotes.into_iter().map(ConflatedQuote::from).collect();
-                Ok(py_quotes.into_pyobject(py)?.unbind())
-            },
+            async move { wait_dirty_impl(&shared, version_rx, timeout).await },
+            quotes_to_py,
         )
     }
 
@@ -412,22 +310,15 @@ impl MarketDataStream {
             .shared
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let quotes = guard.conflator.byma_settlements(ticker);
-        BymaSettlementQuotes::from_core_refs(py, &quotes, |py, quote| {
-            Ok(Py::new(py, ConflatedQuote::from((*quote).clone()))?.into_any())
-        })
+        conflator_byma_settlements(py, &guard.conflator, ticker)
     }
 
     fn caucion_curve(&self, py: Python<'_>, currency: &str) -> PyResult<CaucionCurve> {
-        let cur = parse_caucion_currency(currency)?;
         let guard = self
             .shared
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let curve = guard.conflator.caucion_curve(cur);
-        CaucionCurve::from_core_refs(py, &curve, |py, quote| {
-            Ok(Py::new(py, ConflatedQuote::from((*quote).clone()))?.into_any())
-        })
+        conflator_caucion_curve(py, &guard.conflator, currency)
     }
 
     fn stats(&self) -> WsStats {
@@ -468,15 +359,36 @@ impl MarketDataStream {
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.close_coro(py)
-    }
-
-    fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let ready_rx = slf.borrow(py).ensure_started().map_err(ws_err)?;
+        let actor = Arc::clone(&self.actor);
+        let shared = Arc::clone(&self.shared);
+        let version_tx = Arc::clone(&self.version_tx);
+        let ready_tx = Arc::clone(&self.ready_tx);
         spawn_lazy_coro(
             py,
             async move {
-                await_ready(ready_rx).await.map_err(ws_err)?;
+                close_actor(&actor, &shared, &version_tx, &ready_tx).await;
+                Ok(())
+            },
+            |py, ()| Ok(py.None()),
+        )
+    }
+
+    fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let (actor, shared, version_tx, ready_tx) = {
+            let borrowed = slf.borrow(py);
+            (
+                Arc::clone(&borrowed.actor),
+                Arc::clone(&borrowed.shared),
+                Arc::clone(&borrowed.version_tx),
+                Arc::clone(&borrowed.ready_tx),
+            )
+        };
+        spawn_lazy_coro(
+            py,
+            async move {
+                start_actor(&actor, &shared, &version_tx, &ready_tx)
+                    .await
+                    .map_err(ws_err)?;
                 Ok(slf)
             },
             |_, stream| Ok(stream.into_any()),
@@ -490,11 +402,14 @@ impl MarketDataStream {
         _exc_val: &Bound<'_, PyAny>,
         _exc_tb: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let close_fut = self.begin_close();
+        let actor = Arc::clone(&self.actor);
+        let shared = Arc::clone(&self.shared);
+        let version_tx = Arc::clone(&self.version_tx);
+        let ready_tx = Arc::clone(&self.ready_tx);
         spawn_lazy_coro(
             py,
             async move {
-                close_fut.await;
+                close_actor(&actor, &shared, &version_tx, &ready_tx).await;
                 Ok(false)
             },
             |py, suppress| Ok(suppress.into_pyobject(py)?.to_owned().into_any().unbind()),
@@ -511,17 +426,13 @@ impl MarketDataStream {
         spawn_lazy_coro(
             py,
             async move {
-                let batch = wait_dirty_impl(shared, version_rx, None).await?;
+                let batch = wait_dirty_impl(&shared, version_rx, None).await?;
                 if batch.is_empty() {
                     return Err(PyStopAsyncIteration::new_err(()));
                 }
                 Ok(batch)
             },
-            |py, quotes| {
-                let py_quotes: Vec<ConflatedQuote> =
-                    quotes.into_iter().map(ConflatedQuote::from).collect();
-                Ok(py_quotes.into_pyobject(py)?.unbind())
-            },
+            quotes_to_py,
         )
     }
 
@@ -539,28 +450,102 @@ impl MarketDataStream {
     }
 }
 
-struct ActorClientSeed {
-    client: WsClient,
-    initial_products: Vec<CoreProductId>,
+fn quotes_to_py(py: Python<'_>, quotes: Vec<CoreConflatedQuote>) -> PyResult<Py<PyAny>> {
+    let py_quotes: Vec<ConflatedQuote> = quotes.into_iter().map(ConflatedQuote::from).collect();
+    Ok(py_quotes.into_pyobject(py)?.unbind())
 }
 
-fn client_wrapper_init(client: WsClient, initial_products: Vec<CoreProductId>) -> ActorClientSeed {
-    ActorClientSeed {
-        client,
-        initial_products,
+async fn start_actor(
+    actor: &Arc<Mutex<ActorSlot>>,
+    shared: &Arc<RwLock<SharedStreamState>>,
+    version_tx: &Arc<watch::Sender<u64>>,
+    ready_tx: &Arc<watch::Sender<ReadyState>>,
+) -> Result<(), CoreWsError> {
+    let ready_rx = {
+        let mut guard = actor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *guard {
+            ActorSlot::Running { .. } => ready_tx.subscribe(),
+            ActorSlot::Closed => {
+                let shared_guard = shared
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                return match &shared_guard.fatal_error {
+                    Some(err) => Err(err.clone()),
+                    None => Err(CoreWsError::Closed),
+                };
+            }
+            ActorSlot::NotStarted(slot) => {
+                let pending = slot.take().ok_or(CoreWsError::Closed)?;
+                let rt = tokio_runtime().map_err(|err| CoreWsError::Config(err.to_string()))?;
+                let client = pending.factory.build()?;
+                let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
+                let ready_rx = ready_tx.subscribe();
+
+                let handle = rt.spawn(run_stream_actor(
+                    client,
+                    pending.initial_products,
+                    control_rx,
+                    Arc::clone(shared),
+                    Arc::clone(version_tx),
+                    Arc::clone(ready_tx),
+                ));
+                *guard = ActorSlot::Running { control_tx, handle };
+                ready_rx
+            }
+        }
+    };
+    await_ready(ready_rx).await
+}
+
+async fn close_actor(
+    actor: &Arc<Mutex<ActorSlot>>,
+    shared: &Arc<RwLock<SharedStreamState>>,
+    version_tx: &Arc<watch::Sender<u64>>,
+    ready_tx: &Arc<watch::Sender<ReadyState>>,
+) {
+    let taken = {
+        let mut guard = actor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match std::mem::replace(&mut *guard, ActorSlot::Closed) {
+            ActorSlot::Running { control_tx, handle } => Some((control_tx, handle)),
+            ActorSlot::NotStarted(_) | ActorSlot::Closed => None,
+        }
+    };
+
+    if let Some((control_tx, mut handle)) = taken {
+        let _ = control_tx.send(WsControl::Shutdown).await;
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+        }
     }
+
+    {
+        let mut guard = shared
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        guard.state = WsState::Closed;
+    }
+    transition_ready(ready_tx, ReadyState::Closed);
+    bump_version(version_tx);
 }
 
 async fn run_stream_actor(
-    seed: ActorClientSeed,
+    mut client: WsClient,
+    initial_products: Vec<CoreProductId>,
     mut control_rx: mpsc::Receiver<WsControl>,
     shared: Arc<RwLock<SharedStreamState>>,
     version_tx: Arc<watch::Sender<u64>>,
     ready_tx: Arc<watch::Sender<ReadyState>>,
 ) {
-    let mut client = seed.client;
-    if !seed.initial_products.is_empty() {
-        if let Err(err) = client.subscribe_products(seed.initial_products).await {
+    if !initial_products.is_empty() {
+        if let Err(err) = client.subscribe_products(initial_products).await {
             finish_with_error(&shared, &version_tx, &ready_tx, err);
             return;
         }
@@ -569,9 +554,7 @@ async fn run_stream_actor(
     loop {
         match client.next_event_with_control(&mut control_rx).await {
             Ok(Some(notif)) => {
-                let should_break =
-                    apply_notification(&client, notif, &shared, &version_tx, &ready_tx);
-                if should_break {
+                if apply_notification(&client, notif, &shared, &version_tx, &ready_tx) {
                     break;
                 }
             }
@@ -604,14 +587,7 @@ fn apply_notification(
         match notif {
             WsNotification::Connected => {
                 guard.push_event(StreamEvent::new("connected", None, None, None));
-                ready_tx.send_if_modified(|state| {
-                    if matches!(state, ReadyState::Pending) {
-                        *state = ReadyState::Connected;
-                        true
-                    } else {
-                        false
-                    }
-                });
+                transition_ready(ready_tx, ReadyState::Connected);
             }
             WsNotification::Disconnected { reason } => {
                 guard.push_event(StreamEvent::new(
@@ -651,27 +627,13 @@ fn apply_notification(
             WsNotification::Closed => {
                 guard.closed = true;
                 guard.push_event(StreamEvent::new("closed", None, None, None));
-                ready_tx.send_if_modified(|state| {
-                    if matches!(state, ReadyState::Pending) {
-                        *state = ReadyState::Closed;
-                        true
-                    } else {
-                        false
-                    }
-                });
+                transition_ready(ready_tx, ReadyState::Closed);
                 closed = true;
             }
             WsNotification::FatalError(err) => {
                 guard.fatal_error = Some(err.clone());
                 guard.closed = true;
-                ready_tx.send_if_modified(|state| {
-                    if matches!(state, ReadyState::Pending) {
-                        *state = ReadyState::Failed(err);
-                        true
-                    } else {
-                        false
-                    }
-                });
+                transition_ready(ready_tx, ReadyState::Failed(err));
                 closed = true;
             }
         }
@@ -693,14 +655,7 @@ fn finish_closed(
         guard.sync_from_client(client);
         guard.closed = true;
     }
-    ready_tx.send_if_modified(|state| {
-        if matches!(state, ReadyState::Pending) {
-            *state = ReadyState::Closed;
-            true
-        } else {
-            false
-        }
-    });
+    transition_ready(ready_tx, ReadyState::Closed);
     bump_version(version_tx);
 }
 
@@ -717,15 +672,19 @@ fn finish_with_error(
         guard.fatal_error = Some(err.clone());
         guard.closed = true;
     }
+    transition_ready(ready_tx, ReadyState::Failed(err));
+    bump_version(version_tx);
+}
+
+fn transition_ready(ready_tx: &watch::Sender<ReadyState>, next: ReadyState) {
     ready_tx.send_if_modified(|state| {
         if matches!(state, ReadyState::Pending) {
-            *state = ReadyState::Failed(err);
+            *state = next;
             true
         } else {
             false
         }
     });
-    bump_version(version_tx);
 }
 
 fn bump_version(version_tx: &watch::Sender<u64>) {
@@ -748,26 +707,33 @@ async fn await_ready(mut ready_rx: watch::Receiver<ReadyState>) -> Result<(), Co
     }
 }
 
+fn try_take_dirty_or_terminal(
+    shared: &Arc<RwLock<SharedStreamState>>,
+) -> Option<Result<Vec<CoreConflatedQuote>, PyErr>> {
+    let mut guard = shared
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.conflator.dirty_count() > 0 {
+        return Some(Ok(guard.conflator.drain_dirty()));
+    }
+    if let Some(err) = &guard.fatal_error {
+        return Some(Err(ws_err(err.clone())));
+    }
+    if guard.closed {
+        return Some(Ok(Vec::new()));
+    }
+    None
+}
+
 async fn wait_dirty_impl(
-    shared: Arc<RwLock<SharedStreamState>>,
+    shared: &Arc<RwLock<SharedStreamState>>,
     mut version_rx: watch::Receiver<u64>,
     timeout: Option<Duration>,
-) -> Result<Vec<xoms_core::conflation::ConflatedQuote>, PyErr> {
+) -> Result<Vec<CoreConflatedQuote>, PyErr> {
     let start = Instant::now();
     loop {
-        {
-            let mut guard = shared
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.conflator.dirty_count() > 0 {
-                return Ok(guard.conflator.drain_dirty());
-            }
-            if let Some(err) = &guard.fatal_error {
-                return Err(ws_err(err.clone()));
-            }
-            if guard.closed {
-                return Ok(Vec::new());
-            }
+        if let Some(result) = try_take_dirty_or_terminal(shared) {
+            return result;
         }
 
         if let Some(limit) = timeout {
@@ -777,22 +743,14 @@ async fn wait_dirty_impl(
             if remaining.is_zero() {
                 return Ok(Vec::new());
             }
-            match tokio::time::timeout(remaining, version_rx.changed()).await {
-                Err(_) => return Ok(Vec::new()),
-                Ok(Err(_)) => continue,
-                Ok(Ok(())) => continue,
+            if tokio::time::timeout(remaining, version_rx.changed())
+                .await
+                .is_err()
+            {
+                return Ok(Vec::new());
             }
         } else if version_rx.changed().await.is_err() {
-            let mut guard = shared
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.conflator.dirty_count() > 0 {
-                return Ok(guard.conflator.drain_dirty());
-            }
-            if let Some(err) = &guard.fatal_error {
-                return Err(ws_err(err.clone()));
-            }
-            return Ok(Vec::new());
+            return try_take_dirty_or_terminal(shared).unwrap_or(Ok(Vec::new()));
         }
     }
 }

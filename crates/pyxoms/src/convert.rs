@@ -8,7 +8,7 @@ use pyo3::sync::PyOnceLock;
 use rust_decimal::Decimal;
 
 use xoms_core::caucion::CaucionCurrency;
-use xoms_core::types::{InstrumentKind, Settlement};
+use xoms_core::types::{InstrumentKind, ParsedSymbol, ProductId, Settlement};
 
 use crate::errors::protocol_err;
 
@@ -94,6 +94,19 @@ pub fn parse_caucion_currency(raw: &str) -> PyResult<CaucionCurrency> {
 /// Parses `"CI"`, `"24hs"`, or `"48hs"` into [`Settlement`].
 pub fn parse_settlement(raw: &str) -> PyResult<Settlement> {
     raw.parse::<Settlement>().map_err(protocol_err)
+}
+
+/// Parses raw symbol strings into wire [`ProductId`] values via [`ParsedSymbol::parse`].
+pub fn parse_symbol_products(symbols: &[String]) -> PyResult<Vec<ProductId>> {
+    let mut products = Vec::with_capacity(symbols.len());
+    for sym in symbols {
+        products.push(
+            ParsedSymbol::parse(sym)
+                .map_err(protocol_err)?
+                .to_product_id(),
+        );
+    }
+    Ok(products)
 }
 
 /// Returns the canonical lowercase string label for an [`InstrumentKind`].
