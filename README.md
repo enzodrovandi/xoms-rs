@@ -9,6 +9,47 @@ An unofficial, high-reliability market data client compatible with Primary API /
 > - **Bring Your Own Credentials**: Users are solely responsible for complying with their broker/ALyC terms, exchange market data licensing, and Primary homologation requirements.
 > - **Zero Real Market Data**: This repository strictly forbids committing or pasting real exchange quotes, catalogs, tokens, or account numbers.
 
+## Key Features
+
+- **Memory-safe Rust core + pure `rustls`**: `#![forbid(unsafe_code)]` in `xoms-core`, HTTPS-only REST (redirects disabled), `wss://`-only WebSockets, and `openssl-sys` banned via `cargo-deny`.
+- **GIL-releasing Python ABI3 (`>=3.12`)**: Background Tokio WebSocket actor, single-wheel ABI3 compatibility across Python 3.12–3.14, and frozen Python objects.
+- **Financial precision**: Exact `rust_decimal::Decimal` / `decimal.Decimal` for prices, sizes, and volumes (never `f64`), plus UTC timestamps/dates.
+- **Market structure correctness**: Preserves separate BYMA settlements (`CI`, `24hs`, `48hs`) in `BymaSettlementQuotes`, supports `BymaOther` suffixes (`72hs`, `T0`, `T1`, `T2`, `CN`, `PL`), models `PESOS` / `DOLAR` / `CABLE` caucion term curves (`1..=365` days), and enforces strict outbound `smd` key ordering (`type` first, `symbol` before `marketId`).
+- **Resilient Sans-I/O WebSocket engine**: Zero-`f64` exponential backoff+jitter, 50-minute monotonic `/auth/getToken` TTL refresh, heartbeat/idle checks, stateful field-merging `Conflator`, and anti-batch-poisoning symbol pruning.
+
+## Quick Usage (Python `asyncio`)
+
+```python
+import asyncio
+from pyxoms import InstrumentCatalog, MarketDataClient, XomsConfig
+
+
+async def main() -> None:
+    # Reads XOMS_ENV (REMARKET | LIVE | LIVE:<BROKER>), XOMS_API_URL, XOMS_WS_URL, XOMS_USER, XOMS_PASSWORD
+    cfg = XomsConfig.from_env()
+    client = MarketDataClient(cfg)
+
+    # Fetch and cache the catalog losslessly without rebuilding dicts in Python
+    catalog = await client.fetch_catalog()
+    cached_json = catalog.to_json()
+    reloaded = InstrumentCatalog.parse_json(cached_json)
+    print(f"Loaded {len(reloaded)} instruments")
+
+    # Conflated WebSocket stream (example synthetic symbols)
+    async with client.stream(["MERV - XMEV - SYNA - 24hs", "MERV - XMEV - PESOS - 1D"]) as stream:
+        dirty = await stream.wait_dirty(timeout_ms=2_000)
+        for quote in dirty:
+            bid = quote.best_bid.price if quote.best_bid else None
+            print(quote.instrument.symbol, bid)
+
+        byma = stream.byma_settlements("SYNA")
+        pesos_curve = stream.caucion_curve("PESOS")
+        print(byma.t24h, pesos_curve.shortest())
+
+
+asyncio.run(main())
+```
+
 ## Quick Path
 
 Prerequisites: Rust stable (`rustfmt`, `clippy`), `cargo-deny`, and `uv` (Python >= 3.12).
@@ -39,6 +80,25 @@ cargo test -p xoms-core --test remarkets_smoke -- --ignored --nocapture
 uv run python examples/remarkets_smoke.py
 ```
 
+### Building a Wheel
+
+```bash
+uv sync --extra dev
+uv run maturin build --release --out dist
+uv pip install dist/pyxoms-*.whl
+```
+
+## Synthetic Benchmark Snapshot
+
+Measured offline via `uv run python benchmarks/compare_pure_python.py` on Linux x86_64 (CPython 3.14, `--release` ABI3 wheel) against an equivalent pure-Python baseline (`stdlib json` + `Decimal`):
+
+| Workload (100% synthetic) | Pure Python (`json` + `Decimal`) | `pyxoms` (Rust ABI3) | Improvement |
+|---|---:|---:|---:|
+| Catalog parse (1,600 instruments ×10) | `7.20 ms` median | **`2.72 ms`** median | **`2.6x` faster** |
+| Batch parse + conflate (20k msgs) | `114,991 msg/s` | **`489,031 msg/s`** | **`4.3x` throughput** |
+| Async burst & event-loop jitter (10k frames) | `112,874 msg/s` (`p99` `196.3 µs`) | **`372,305 msg/s`** (`p99` `2.1 µs`) | **`3.3x` (`max_stall` `0.21 ms` → `0.04 ms`)** |
+| Python heap peak (`tracemalloc`, 10k frames) | `79.0 KiB` | **`24.7 KiB`** | **`3.2x` smaller** |
+
 ## Architecture
 
 | Component | Role | Stack |
@@ -60,7 +120,8 @@ See [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) for the rationale behind th
 - **Stage 1 (Done)**: Domain & protocol (`config` environment guards, `SecretString`, `Clock`, `BymaSettlementQuotes`, strict `smd` field ordering, dual `Md` parser with `rust_decimal` and `jiff::Timestamp`, and `status: ERROR` missing-product parser).
 - **Stage 2 (Done)**: Async REST client (`auth` `/auth/getToken` with 50m monotonic TTL, `ReqwestTransport` over `rustls`, `InstrumentCatalog`, and `RestClient` with 401 refresh and bounded retries).
 - **Stage 3 (Done)**: Sans-I/O WebSocket engine (`WsEngine` / `WsClient`), `WsTransport` + `TungsteniteTransport` (`rustls`) / `FakeWsTransport`, zero-`f64` backoff+jitter, `caucion` term-curve domain, stateful field-merging `Conflator`, and anti-batch-poisoning isolation.
-- **Stage 4 (Done)**: Full `pyxoms` ABI3 async/conflated Python API (`MarketDataClient`, background-Tokio `MarketDataStream`, frozen `Decimal`/`UTC` domain objects, lazy cancel-safe `asyncio` bridge) + `criterion` and Python latency/throughput benchmarks.
+- **Stage 4 & `v0.1.1` (Released)**: Full `pyxoms` ABI3 async/conflated Python API (`MarketDataClient`, background-Tokio `MarketDataStream`, frozen `Decimal`/`UTC` domain objects, lazy cancel-safe `asyncio` bridge), `criterion`/Python benchmarks, `CABLE` cauciones, `BymaOther` suffixes, configurable `WsConfig.subscription_entries`, and lossless `InstrumentCatalog.to_json()`.
+- **`v0.2.0` (Planned)**: Optional lossless tick-by-tick stream mode (`MarketDataMessage` delivery alongside conflated snapshots).
 
 ## AI-Friendly Integration
 

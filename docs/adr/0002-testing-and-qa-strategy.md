@@ -40,11 +40,11 @@ Each milestone requires its corresponding QA layer before merging into `main`:
    - **Unit tests**: 100% synthetic coverage of environment/URL guards, secret redaction, `smd` field ordering, BYMA settlement preservation, dual `Md` parsing, UTC timestamps, and `status: ERROR` missing-product frames.
    - **Property-based testing (`proptest`)**: Configured in `[dev-dependencies]` (`default-features = false`, `features = ["std"]`, `failure_persistence: None`) in `crates/xoms-core/tests/proptest_stage1.rs` verifying secret redaction, host/port bypass guards, strict `smd` key ordering, BYMA settlement isolation, dual `Md` `Decimal` equivalence, multi-unit epoch timestamp equality, UTF-8 panic freedom, and missing-product preamble round-trips.
 
-2. **Stage 2 — Async REST Client (`auth` 50m TTL + `catalog` over `rustls`)**
+2. **Stage 2 — Async REST Client (`auth` 50m TTL + `catalog` over `rustls`) (Done)**
    - **Offline integration tests**: Mock HTTP trait + `FakeClock` verifying proactive token refresh around the 50-minute TTL, `401`/`429`/5xx retry and failure handling, and strict `X-Auth-Token` redaction across headers, logs, and errors.
    - **Property-based testing (`proptest`)**: Token lifecycle state transitions across arbitrary `FakeClock` advancements and synthetic instrument catalog parsing with missing, null, or unexpected fields across ROFEX/BYMA instruments.
 
-3. **Stage 3 — WebSocket Engine (Reconnect, Anti-Batch-Poisoning, Conflation)**
+3. **Stage 3 — WebSocket Engine (Reconnect, Anti-Batch-Poisoning, Conflation) (Done)**
    - **Sans-I/O architecture**: Structure the WebSocket engine as a pure state machine (`event -> state transition + outbound commands`) decoupled from socket I/O.
    - **Stateful `proptest` / deterministic simulation testing**: Drive the real Rust state machine with `FakeTransport` and `FakeClock` across seeded random sequences of `Connect`, `Disconnect`, mid-batch failures, `Product ... don't exist` poisoning errors, token expiration during reconnect, and conflation bursts—asserting global invariants directly against the implementation.
    - **Rationale vs. TLA+ in CI**: Deterministic simulation over a Sans-I/O Rust core explores thousands of failure interleavings with reproducible seeds directly on production code without the *spec drift* cost of maintaining a separate TLA+ / TLC CI pipeline. A short TLA+ design sketch in `docs/` remains optional prior to Stage 3 if needed to explore protocol invariants on paper, and `loom`/`shuttle` may be added selectively if complex shared-state concurrency is introduced.
