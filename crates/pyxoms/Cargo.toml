@@ -14,7 +14,11 @@ test = false
 doctest = false
 
 [dependencies]
-pyo3 = { workspace = true, features = ["abi3-py312", "extension-module"] }
+jiff = { workspace = true }
+pyo3 = { workspace = true, features = ["abi3-py312", "extension-module", "rust_decimal"] }
+rust_decimal = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+url = { workspace = true }
 xoms-core = { path = "../xoms-core", version = "0.1.0" }
 
 [lints]

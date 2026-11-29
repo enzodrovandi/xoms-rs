@@ -1,6 +1,23 @@
-//! Python ABI3 extension module exposing [`xoms_core`] primitives to Python.
+//! Python ABI3 extension module exposing [`xoms_core`] primitives, async REST client,
+//! and conflated WebSocket stream to Python.
+
+mod client;
+mod convert;
+mod errors;
+mod runtime;
+mod stream;
+mod testing;
+mod types;
 
 use pyo3::prelude::*;
+
+use client::MarketDataClient;
+use stream::MarketDataStream;
+use types::{
+    BymaSettlementQuotes, CaucionCurve, CaucionSymbol, ConflatedQuote, Conflator, Credentials,
+    Instrument, InstrumentCatalog, ParsedSymbol, ProductId, QuoteLevel, RetryPolicy, StreamEvent,
+    TradePrint, WsConfig, WsStats, XomsConfig,
+};
 
 /// Returns the semantic version of the underlying `xoms-core` Rust crate.
 #[pyfunction]
@@ -16,8 +33,32 @@ fn order_routing_enabled() -> bool {
 
 /// Native extension module for `pyxoms`.
 #[pymodule]
-fn _pyxoms(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _pyxoms(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    errors::register(py, m)?;
+
     m.add_function(wrap_pyfunction!(core_version, m)?)?;
     m.add_function(wrap_pyfunction!(order_routing_enabled, m)?)?;
+
+    m.add_class::<Credentials>()?;
+    m.add_class::<XomsConfig>()?;
+    m.add_class::<RetryPolicy>()?;
+    m.add_class::<WsConfig>()?;
+    m.add_class::<ProductId>()?;
+    m.add_class::<QuoteLevel>()?;
+    m.add_class::<TradePrint>()?;
+    m.add_class::<CaucionSymbol>()?;
+    m.add_class::<ParsedSymbol>()?;
+    m.add_class::<BymaSettlementQuotes>()?;
+    m.add_class::<CaucionCurve>()?;
+    m.add_class::<Instrument>()?;
+    m.add_class::<InstrumentCatalog>()?;
+    m.add_class::<ConflatedQuote>()?;
+    m.add_class::<WsStats>()?;
+    m.add_class::<StreamEvent>()?;
+    m.add_class::<Conflator>()?;
+    m.add_class::<MarketDataClient>()?;
+    m.add_class::<MarketDataStream>()?;
+
+    testing::register(py, m)?;
     Ok(())
 }
