@@ -11,7 +11,7 @@ use crate::conflation::{ConflatedQuote, Conflator};
 use crate::error::{AuthError, WsError};
 use crate::rest::AuthManager;
 use crate::types::{ParsedSymbol, ProductId};
-use crate::ws::config::WsConfig;
+use crate::ws::config::{process_entropy_jitter_seed, WsConfig, DEFAULT_JITTER_SEED};
 use crate::ws::state::{
     WsCommand, WsEngine, WsEvent, WsFailureReason, WsNotification, WsState, WsStats,
 };
@@ -41,12 +41,15 @@ impl WsClient {
     /// Returns [`WsError::Config`] if `ws_config` fails validation.
     pub fn new(
         config: XomsConfig,
-        ws_config: WsConfig,
+        mut ws_config: WsConfig,
         auth: Arc<AuthManager>,
     ) -> Result<Self, WsError> {
         let transport: Arc<dyn WsTransport> = Arc::new(TungsteniteTransport::new());
         let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
         let sleeper: Arc<dyn Sleeper> = Arc::new(TokioSleeper);
+        if ws_config.jitter_seed == DEFAULT_JITTER_SEED {
+            ws_config.jitter_seed = process_entropy_jitter_seed(clock.now_utc().as_nanosecond());
+        }
         Self::with_components(config, ws_config, auth, transport, clock, sleeper)
     }
 
@@ -178,7 +181,10 @@ impl WsClient {
     pub async fn next_event(&mut self) -> Result<Option<WsNotification>, WsError> {
         loop {
             if let Some(notif) = self.pending_notifications.pop_front() {
-                return Ok(Some(notif));
+                return match notif {
+                    WsNotification::FatalError(err) => Err(err),
+                    other => Ok(Some(other)),
+                };
             }
 
             match self.engine.state().clone() {
@@ -400,6 +406,7 @@ impl WsClient {
                     };
                     if let Err(err) = send_res {
                         self.connection = None;
+                        queue.clear();
                         Some(self.engine.handle_event(
                             WsEvent::Disconnected { reason: err },
                             self.clock.now_monotonic(),
@@ -415,6 +422,7 @@ impl WsClient {
                     };
                     if let Err(err) = send_res {
                         self.connection = None;
+                        queue.clear();
                         Some(self.engine.handle_event(
                             WsEvent::Disconnected { reason: err },
                             self.clock.now_monotonic(),
@@ -680,17 +688,15 @@ mod tests {
             Some(WsNotification::Connected)
         ));
 
-        // 10s -> SendPing, 20s -> SendPing, 25s -> idle timeout Disconnected + FatalError(ReconnectExhausted).
+        // 10s -> SendPing, 20s -> SendPing, 25s -> idle timeout Disconnected + Err(ReconnectExhausted).
         assert!(matches!(
             client.next_event().await.unwrap(),
             Some(WsNotification::Disconnected { .. })
         ));
-        assert!(matches!(
-            client.next_event().await.unwrap(),
-            Some(WsNotification::FatalError(WsError::ReconnectExhausted {
-                attempts: 0
-            }))
-        ));
+        assert_eq!(
+            client.next_event().await.unwrap_err(),
+            WsError::ReconnectExhausted { attempts: 0 }
+        );
         assert_eq!(
             sleeper.recorded_sleeps(),
             vec![
@@ -705,5 +711,75 @@ mod tests {
             vec![WsMessage::Ping(Vec::new()), WsMessage::Ping(Vec::new())]
         );
         assert!(ws_transport.was_closed(0));
+    }
+
+    #[tokio::test]
+    async fn send_failure_drops_remaining_stale_batches_and_recovers_on_reconnect() {
+        let clock = fake_clock();
+        let sleeper = Arc::new(FakeSleeper::new(clock.clone()));
+        let http = Arc::new(ScriptedAuthHttp::new(vec![Ok(HttpResponse::new(
+            200,
+            [("X-Auth-Token", "tok-batch-err")],
+            Vec::new(),
+        ))]));
+        let auth = Arc::new(AuthManager::new(synth_config(), http, clock.clone()));
+
+        let failing_conn =
+            FakeWsConnectionScript::default().with_send_error(WsTransportError::Send);
+        let healthy_conn = FakeWsConnectionScript::from_text_frames([
+            r#"{"type":"Md","timestamp":1700000000,"instrumentId":{"symbol":"SYNA","marketId":"ROFX"},"marketData":{"LA":{"price":111.0}}}"#,
+        ]);
+        let ws_transport = Arc::new(FakeWsTransport::with_outcomes([
+            Ok(failing_conn),
+            Ok(healthy_conn),
+        ]));
+        let ws_cfg = WsConfig {
+            max_symbols_per_batch: 1,
+            backoff: BackoffPolicy {
+                initial_delay: Duration::from_secs(1),
+                max_delay: Duration::from_secs(1),
+                jitter_ratio_pct: 0,
+                max_reconnect_attempts: Some(2),
+            },
+            ..WsConfig::default()
+        };
+
+        let mut client = WsClient::with_components(
+            synth_config(),
+            ws_cfg,
+            auth,
+            ws_transport.clone(),
+            clock,
+            sleeper,
+        )
+        .unwrap();
+        client
+            .subscribe_symbols(["SYNA", "SYNB", "SYNC"])
+            .await
+            .unwrap();
+        client.connect().await.unwrap();
+
+        assert!(matches!(
+            client.next_event().await.unwrap(),
+            Some(WsNotification::Connected)
+        ));
+        assert!(matches!(
+            client.next_event().await.unwrap(),
+            Some(WsNotification::Disconnected {
+                reason: WsTransportError::Send
+            })
+        ));
+        assert!(matches!(
+            client.next_event().await.unwrap(),
+            Some(WsNotification::Connected)
+        ));
+        assert!(matches!(
+            client.next_event().await.unwrap(),
+            Some(WsNotification::MarketData(_))
+        ));
+
+        // First socket never queued stale remaining batches; second socket sent all 3 batches.
+        assert!(ws_transport.sent_messages(0).unwrap().is_empty());
+        assert_eq!(ws_transport.sent_messages(1).unwrap().len(), 3);
     }
 }

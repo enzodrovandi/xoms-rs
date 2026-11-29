@@ -23,7 +23,7 @@ Stages 1–3 (`xoms-core` domain, protocol, async REST client, stateful conflati
   - `rest::auth::{AuthManager, TokenCache, AUTH_TOKEN_PATH, DEFAULT_TOKEN_TTL}` (`/auth/getToken`, 50m monotonic TTL, single-flight mutex)
   - `rest::catalog::{Instrument, InstrumentCatalog, INSTRUMENTS_ALL_PATH, INSTRUMENTS_DETAILS_PATH}` (exact `Decimal` fields, UTC maturity dates, BYMA settlement separation, and `caucion_curve`)
   - `rest::client::{RestClient, RetryPolicy}` (re-exports `clock::Sleeper`/`FakeSleeper`/`TokioSleeper`; 401 single refresh, 429/5xx bounded retries)
-  - `ws::{WsClient, WsEngine, WsConfig, BackoffPolicy, DeterministicRng, WsState, WsFailureReason, WsEvent, WsCommand, WsNotification, WsStats, WsStepOutput, WsTransport, WsConnection, WsMessage, WsTransportError, TungsteniteTransport, FakeWsTransport, FakeWsConnectionScript, FakeWsStep}` (Sans-I/O state machine, `tokio-tungstenite` + `rustls`, anti-batch-poisoning, fail-fast auth 401, WS 401 single refresh, zero-`f64` backoff+jitter, heartbeat/idle timeouts)
+  - `ws::{WsClient, WsEngine, WsConfig, BackoffPolicy, DeterministicRng, WsState, WsFailureReason, WsEvent, WsCommand, WsNotification, WsStats, WsStepOutput, WsTransport, WsConnection, WsMessage, WsTransportError, TungsteniteTransport, FakeWsTransport, FakeWsConnectionScript, FakeWsStep, DEFAULT_JITTER_SEED, DEFAULT_WS_CONNECT_TIMEOUT}` (Sans-I/O state machine, `tokio-tungstenite` + `rustls` with connect timeout, per-process prod jitter seed, requested-only pruning, fail-fast auth 401, WS 401 single refresh, zero-`f64` backoff+jitter, heartbeat/idle timeouts)
 - Python package `pyxoms` (`python/pyxoms/__init__.py`, `python/pyxoms/_pyxoms.pyi`):
   - `pyxoms.__version__: str`
   - `pyxoms.core_version() -> str`

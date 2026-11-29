@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::ProtocolError;
 use crate::types::{ProductId, DEFAULT_MARKET_ID};
@@ -60,8 +60,18 @@ impl FromStr for CaucionCurrency {
 }
 
 /// Validated caucion tenor in calendar days (`1..=365`, formatted `<N>D`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct CaucionTerm(u16);
+
+impl<'de> Deserialize<'de> for CaucionTerm {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let days = u16::deserialize(deserializer)?;
+        Self::new(days).map_err(serde::de::Error::custom)
+    }
+}
 
 impl CaucionTerm {
     /// Minimum supported caucion tenor in days (`1D`).
@@ -312,5 +322,19 @@ mod tests {
         assert_eq!(curve.remove(d7), Some("rate-7"));
         assert_eq!(curve.get(d7), None);
         assert_eq!(curve.len(), 2);
+    }
+
+    #[test]
+    fn caucion_term_deserialize_enforces_range_invariants() {
+        assert_eq!(
+            serde_json::from_str::<CaucionTerm>("1").unwrap(),
+            CaucionTerm::new(1).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_str::<CaucionTerm>("365").unwrap(),
+            CaucionTerm::new(365).unwrap()
+        );
+        assert!(serde_json::from_str::<CaucionTerm>("0").is_err());
+        assert!(serde_json::from_str::<CaucionTerm>("366").is_err());
     }
 }

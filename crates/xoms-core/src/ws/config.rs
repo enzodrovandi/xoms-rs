@@ -1,5 +1,7 @@
 //! WebSocket engine configuration, deterministic PRNG, and zero-`f64` exponential backoff.
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::time::Duration;
 
 use crate::error::WsError;
@@ -24,6 +26,14 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Default minimum connected duration that qualifies as a healthy session for resetting backoff.
 pub const DEFAULT_HEALTHY_SESSION_THRESHOLD: Duration = Duration::from_secs(30);
+
+/// Default deterministic jitter seed used by [`WsConfig::default`] in tests and Sans-I/O engines.
+pub const DEFAULT_JITTER_SEED: u64 = 0x786F_6D73_7273_0003;
+
+pub(crate) fn process_entropy_jitter_seed(now_utc_nanos: i128) -> u64 {
+    let state = RandomState::new();
+    state.hash_one(now_utc_nanos) ^ DEFAULT_JITTER_SEED
+}
 
 /// Deterministic SplitMix64 PRNG for reproducible backoff jitter in simulation and production.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,7 +182,7 @@ impl Default for WsConfig {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             healthy_session_threshold: DEFAULT_HEALTHY_SESSION_THRESHOLD,
             backoff: BackoffPolicy::default(),
-            jitter_seed: 0x786F_6D73_7273_0003,
+            jitter_seed: DEFAULT_JITTER_SEED,
         }
     }
 }

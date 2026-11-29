@@ -1,5 +1,6 @@
 //! Stateful field-merging market data conflator preserving books and session metrics across deltas.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
@@ -179,18 +180,15 @@ impl Conflator {
         self.total_ingested = self.total_ingested.saturating_add(1);
         let seq = self.sequence;
         let key = msg.instrument.clone();
-
-        if let Some(existing) = self.quotes.get_mut(&key) {
-            existing.apply_delta(msg, seq);
-        } else {
-            self.quotes
-                .insert(key.clone(), ConflatedQuote::from_message(msg, seq));
-        }
         self.dirty.insert(key.clone());
 
-        self.quotes
-            .get(&key)
-            .expect("ingested instrument must exist in Conflator")
+        match self.quotes.entry(key) {
+            Entry::Occupied(mut occupied) => {
+                occupied.get_mut().apply_delta(msg, seq);
+                occupied.into_mut()
+            }
+            Entry::Vacant(vacant) => vacant.insert(ConflatedQuote::from_message(msg, seq)),
+        }
     }
 
     /// Returns the latest conflated state for `product`, if any.

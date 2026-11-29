@@ -11,7 +11,7 @@ use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use url::Url;
 
-use crate::error::RestError;
+use crate::error::{is_tls_error_chain, RestError};
 
 /// Default TCP/TLS connect timeout for REST requests.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -304,23 +304,6 @@ fn classify_reqwest_error(err: reqwest::Error) -> HttpTransportError {
     } else {
         HttpTransportError::Request
     }
-}
-
-fn is_tls_error_chain(err: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current: Option<&dyn std::error::Error> = Some(err);
-    while let Some(node) = current {
-        let msg = node.to_string().to_ascii_lowercase();
-        if msg.contains("tls")
-            || msg.contains("rustls")
-            || msg.contains("certificate")
-            || msg.contains("webpki")
-            || msg.contains("handshake")
-        {
-            return true;
-        }
-        current = node.source();
-    }
-    false
 }
 
 /// Safely joins an endpoint `path` (e.g. `"/auth/getToken"`) onto `base` preserving any base prefix.

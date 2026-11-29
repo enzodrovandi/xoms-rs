@@ -475,8 +475,13 @@ impl WsEngine {
                 output.notifications.push(WsNotification::MarketData(msg));
             }
             Ok(InboundFrame::Error(err_frame)) => {
-                if let Some(bad) = &err_frame.missing_product {
-                    self.prune_missing_product(bad, &err_frame.description, output);
+                if let Some(bad) = err_frame
+                    .missing_product
+                    .as_ref()
+                    .filter(|product| self.requested_set.contains(*product))
+                {
+                    let bad = bad.clone();
+                    self.prune_missing_product(&bad, &err_frame.description, output);
                 } else {
                     output
                         .notifications
@@ -788,6 +793,35 @@ mod tests {
         assert!(matches!(
             second_401.commands.as_slice(),
             [WsCommand::ScheduleReconnect { attempt: 0, .. }]
+        ));
+    }
+
+    #[test]
+    fn ignores_unrequested_missing_product_errors() {
+        let mut engine = WsEngine::new(WsConfig::default()).unwrap();
+        engine.handle_event(
+            WsEvent::Subscribe(vec![ProductId::rofx("SYNA").unwrap()]),
+            Duration::ZERO,
+        );
+        engine.handle_event(WsEvent::Start, Duration::ZERO);
+        engine.handle_event(WsEvent::AuthSucceeded(tok("tok-1")), Duration::ZERO);
+        engine.handle_event(WsEvent::Connected, Duration::ZERO);
+
+        let sent = engine.handle_event(
+            WsEvent::FrameReceived(
+                r#"{"status":"ERROR","description":"Product UNREQUESTED:ROFX don't exist"}"#
+                    .to_owned(),
+            ),
+            Duration::from_secs(2),
+        );
+        assert!(engine.pruned_products().is_empty());
+        assert_eq!(engine.stats().products_pruned, 0);
+        assert!(matches!(
+            sent.notifications.as_slice(),
+            [WsNotification::ServerError(ProtocolErrorFrame {
+                missing_product: Some(_),
+                ..
+            })]
         ));
     }
 

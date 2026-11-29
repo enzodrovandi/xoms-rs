@@ -250,3 +250,20 @@ pub enum WsError {
     #[error("WebSocket engine is closed")]
     Closed,
 }
+
+pub(crate) fn is_tls_error_chain(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&dyn std::error::Error> = Some(err);
+    while let Some(node) = current {
+        let msg = node.to_string().to_ascii_lowercase();
+        if msg.contains("tls")
+            || msg.contains("rustls")
+            || msg.contains("certificate")
+            || msg.contains("webpki")
+            || msg.contains("handshake")
+        {
+            return true;
+        }
+        current = node.source();
+    }
+    false
+}

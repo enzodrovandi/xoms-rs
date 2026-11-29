@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
@@ -18,6 +19,10 @@ use tokio_tungstenite::{connect_async_tls_with_config, MaybeTlsStream, WebSocket
 use url::Url;
 
 use crate::config::AuthToken;
+use crate::error::is_tls_error_chain;
+
+/// Default TCP/TLS/WebSocket upgrade handshake timeout.
+pub const DEFAULT_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Boxed future returned by [`WsTransport`] and [`WsConnection`] operations.
 pub type WsFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, WsTransportError>> + Send + 'a>>;
@@ -62,6 +67,10 @@ pub enum WsTransportError {
     #[error("WebSocket connection failed")]
     Connect,
 
+    /// TCP/TLS/WebSocket handshake exceeded the configured connect timeout.
+    #[error("WebSocket connection timed out")]
+    Timeout,
+
     /// Error writing a frame to the WebSocket stream.
     #[error("WebSocket send failed")]
     Send,
@@ -94,19 +103,46 @@ pub trait WsTransport: Send + Sync {
 }
 
 /// Production [`WsTransport`] backed by `tokio-tungstenite` and `rustls` (zero OpenSSL).
-#[derive(Debug, Clone, Default)]
-pub struct TungsteniteTransport;
+///
+/// Uses the `aws-lc-rs` crypto provider bundled with `reqwest`/`rustls`. External
+/// downstream binaries that also enable `rustls/ring` in their dependency graph must
+/// install a process-default `rustls::crypto::CryptoProvider` before opening connections.
+#[derive(Debug, Clone)]
+pub struct TungsteniteTransport {
+    connect_timeout: Duration,
+}
+
+impl Default for TungsteniteTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl TungsteniteTransport {
-    /// Creates a new [`TungsteniteTransport`].
+    /// Creates a new [`TungsteniteTransport`] with [`DEFAULT_WS_CONNECT_TIMEOUT`].
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            connect_timeout: DEFAULT_WS_CONNECT_TIMEOUT,
+        }
+    }
+
+    /// Creates a [`TungsteniteTransport`] with an explicit TCP/TLS/handshake timeout.
+    #[must_use]
+    pub const fn with_connect_timeout(connect_timeout: Duration) -> Self {
+        Self { connect_timeout }
+    }
+
+    /// Returns the configured connect timeout.
+    #[must_use]
+    pub const fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
     }
 }
 
 impl WsTransport for TungsteniteTransport {
     fn connect<'a>(&'a self, url: Url, token: AuthToken) -> WsFuture<'a, Box<dyn WsConnection>> {
+        let connect_timeout = self.connect_timeout;
         Box::pin(async move {
             if url.scheme() != "wss" || !url.username().is_empty() || url.password().is_some() {
                 return Err(WsTransportError::InvalidUrl);
@@ -123,9 +159,13 @@ impl WsTransport for TungsteniteTransport {
                 .map_err(|_| WsTransportError::InvalidHeader)?;
             request.headers_mut().insert("X-Auth-Token", token_header);
 
-            let (stream, _response) = connect_async_tls_with_config(request, None, false, None)
-                .await
-                .map_err(classify_tungstenite_connect_error)?;
+            let (stream, _response) = tokio::time::timeout(
+                connect_timeout,
+                connect_async_tls_with_config(request, None, false, None),
+            )
+            .await
+            .map_err(|_| WsTransportError::Timeout)?
+            .map_err(classify_tungstenite_connect_error)?;
 
             Ok(Box::new(TungsteniteConnection { stream }) as Box<dyn WsConnection>)
         })
@@ -218,23 +258,6 @@ fn classify_tungstenite_receive_error(err: &TungsteniteError) -> WsTransportErro
         TungsteniteError::Io(io_err) if is_tls_error_chain(io_err) => WsTransportError::Tls,
         _ => WsTransportError::Receive,
     }
-}
-
-fn is_tls_error_chain(err: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current: Option<&dyn std::error::Error> = Some(err);
-    while let Some(node) = current {
-        let msg = node.to_string().to_ascii_lowercase();
-        if msg.contains("tls")
-            || msg.contains("rustls")
-            || msg.contains("certificate")
-            || msg.contains("webpki")
-            || msg.contains("handshake")
-        {
-            return true;
-        }
-        current = node.source();
-    }
-    false
 }
 
 /// Scripted step emitted by a synthetic [`FakeWsConnectionScript`].
@@ -507,6 +530,7 @@ mod tests {
     #[tokio::test]
     async fn tungstenite_transport_rejects_insecure_or_userinfo_urls_before_io() {
         let transport = TungsteniteTransport::new();
+        assert_eq!(transport.connect_timeout(), DEFAULT_WS_CONNECT_TIMEOUT);
         let token = AuthToken::new("tok-synth-ws-1").unwrap();
 
         let insecure = Url::parse("ws://api.remarkets.example.test/").unwrap();
@@ -522,6 +546,29 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err_creds, WsTransportError::InvalidUrl);
+    }
+
+    #[tokio::test]
+    async fn tungstenite_transport_enforces_connect_timeout_on_stalled_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let transport = TungsteniteTransport::with_connect_timeout(Duration::from_millis(25));
+        let url = Url::parse(&format!("wss://127.0.0.1:{}/", addr.port())).unwrap();
+        let token = AuthToken::new("tok-timeout-1").unwrap();
+
+        let err = match transport.connect(url, token).await {
+            Ok(_) => panic!("expected Timeout on stalled TLS handshake"),
+            Err(err) => err,
+        };
+        assert_eq!(err, WsTransportError::Timeout);
+        let _ = done_tx.send(());
+        let _ = server.await;
     }
 
     #[tokio::test]
