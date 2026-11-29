@@ -89,7 +89,7 @@ def main() -> None:
         pyxoms.Credentials("synth-adapter-user", "synth-adapter-pass!"),
     )
     gateway: MarketDataGateway = PyxomsGatewayAdapter(cfg)
-    assert gateway.backend_version() == "0.1.2"
+    assert gateway.backend_version() == "0.1.3"
     assert gateway.supports_order_routing() is False
 
     frame_ci = json.dumps(

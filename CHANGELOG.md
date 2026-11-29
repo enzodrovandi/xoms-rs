@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-11-29
+
 ### Changed & Hardened
 - Added `[profile.release]` (`strip = true`, `lto = "thin"`, `codegen-units = 1`, keeping default unwind panics) in `Cargo.toml` to slim production wheels.
 - Adopted PEP 639 (`license = "MIT OR Apache-2.0"`, `license-files`) and PEP 735 (`[dependency-groups] dev`) in `pyproject.toml`.
@@ -78,6 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pure `rustls` TLS (`openssl-sys` banned via `deny.toml`), HTTPS-only REST with redirects disabled, and `wss://`-only WebSockets with bounded connect timeouts.
 - Environment host guards isolating `REMARKET` from live endpoints, redacted `SecretString` credentials/tokens, and `#![forbid(unsafe_code)]` across workspace crates.
 
-[Unreleased]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.2...v0.1.3
+[0.1.2]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/enzodrovandi/xoms-rs/releases/tag/v0.1.0
