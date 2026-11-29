@@ -1,6 +1,7 @@
 //! Typed error hierarchy for `xoms-core`.
 
 use crate::config::Environment;
+use crate::ws::transport::WsTransportError;
 use thiserror::Error;
 
 /// Top-level error returned by `xoms-core` operations.
@@ -21,6 +22,10 @@ pub enum XomsError {
     /// REST transport, HTTP status, or response decoding error.
     #[error(transparent)]
     Rest(#[from] RestError),
+
+    /// WebSocket engine configuration, transport, or lifecycle error.
+    #[error(transparent)]
+    Ws(#[from] WsError),
 }
 
 /// Errors produced when validating runtime configuration and environment guards.
@@ -211,4 +216,37 @@ pub enum RestError {
     /// Decoded JSON payload violated protocol or catalog schema invariants.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
+}
+
+/// Redacted errors produced by the Stage 3 WebSocket engine and client.
+///
+/// Error messages intentionally exclude credentials, auth tokens, headers, and URL userinfo.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WsError {
+    /// Authentication failed when obtaining or refreshing `X-Auth-Token`.
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+
+    /// Protocol validation, serialization, or decoding failure.
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+
+    /// Invalid WebSocket engine or backoff configuration.
+    #[error("invalid WebSocket configuration: {0}")]
+    Config(String),
+
+    /// Underlying WebSocket transport or handshake failure.
+    #[error(transparent)]
+    Transport(#[from] WsTransportError),
+
+    /// Maximum configured reconnect attempts were exhausted.
+    #[error("WebSocket reconnect limit exhausted after {attempts} attempts")]
+    ReconnectExhausted {
+        /// Number of backoff reconnect cycles attempted before giving up.
+        attempts: u32,
+    },
+
+    /// Operation attempted after the WebSocket engine was shut down.
+    #[error("WebSocket engine is closed")]
+    Closed,
 }

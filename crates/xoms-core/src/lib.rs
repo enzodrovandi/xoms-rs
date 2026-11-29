@@ -16,6 +16,7 @@ pub mod error;
 pub mod protocol;
 pub mod rest;
 pub mod types;
+pub mod ws;
 
 /// Indicates whether order-routing endpoints are enabled in this build.
 pub const ORDER_ROUTING_ENABLED: bool = false;

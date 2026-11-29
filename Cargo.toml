@@ -19,6 +19,7 @@ missing_docs = "warn"
 all = "deny"
 
 [workspace.dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 jiff = { version = "1.0", default-features = false, features = ["std", "serde"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 pyo3 = { version = "0.30" }
@@ -28,5 +29,6 @@ secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 thiserror = "2.0"
-tokio = { version = "1.54", default-features = false, features = ["sync", "time"] }
+tokio = { version = "1.54", default-features = false, features = ["macros", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 url = "2.5"

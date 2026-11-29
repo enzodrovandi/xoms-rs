@@ -8,6 +8,7 @@ description = "Unofficial, high-reliability Rust market data client core for Pri
 publish = false
 
 [dependencies]
+futures-util = { workspace = true }
 jiff = { workspace = true }
 reqwest = { workspace = true }
 rust_decimal = { workspace = true }
@@ -16,6 +17,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]

@@ -135,11 +135,11 @@ impl Sleeper for TokioSleeper {
     }
 }
 
-/// Deterministic [`Sleeper`] for offline tests that advances a [`FakeClock`] immediately.
+/// Deterministic [`Sleeper`] for offline tests that advances a [`FakeClock`] when polled.
 #[derive(Debug)]
 pub struct FakeSleeper {
     clock: Arc<FakeClock>,
-    recorded: Mutex<Vec<Duration>>,
+    recorded: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl FakeSleeper {
@@ -148,7 +148,7 @@ impl FakeSleeper {
     pub fn new(clock: Arc<FakeClock>) -> Self {
         Self {
             clock,
-            recorded: Mutex::new(Vec::new()),
+            recorded: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -162,14 +162,40 @@ impl FakeSleeper {
     }
 }
 
+struct FakeSleepFuture {
+    clock: Arc<FakeClock>,
+    recorded: Arc<Mutex<Vec<Duration>>>,
+    duration: Duration,
+    completed: bool,
+}
+
+impl Future for FakeSleepFuture {
+    type Output = ();
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        if !self.completed {
+            self.completed = true;
+            self.clock.advance(self.duration);
+            self.recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(self.duration);
+        }
+        std::task::Poll::Ready(())
+    }
+}
+
 impl Sleeper for FakeSleeper {
     fn sleep<'a>(&'a self, duration: Duration) -> SleepFuture<'a> {
-        self.clock.advance(duration);
-        self.recorded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(duration);
-        Box::pin(async {})
+        Box::pin(FakeSleepFuture {
+            clock: Arc::clone(&self.clock),
+            recorded: Arc::clone(&self.recorded),
+            duration,
+            completed: false,
+        })
     }
 }
 
