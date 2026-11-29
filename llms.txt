@@ -2,7 +2,7 @@
 
 > Unofficial, independent Rust (`xoms-core`) + Python (`pyxoms`) Market Data client compatible with Primary API / xOMS endpoints. Unaffiliated with Primary S.A., A3 Mercados (Matba Rofex), or BYMA.
 
-## Current Release Status: v0.1.0-stage4 (MVP Complete — Market Data Only)
+## Current Release Status: v0.1.0 (MVP — Market Data Only)
 
 Stages 0–4 (`xoms-core` domain, protocol, async REST client, stateful conflation, Sans-I/O WebSocket engine over `rustls`, `pyxoms` ABI3 async/conflated Python bindings, and `criterion` / Python benchmarks) are implemented. Verify exact Python signatures against `python/pyxoms/_pyxoms.pyi`.
 
@@ -30,8 +30,8 @@ Stages 0–4 (`xoms-core` domain, protocol, async REST client, stateful conflati
   - Config & domain (all immutable/frozen): `Credentials`, `XomsConfig` (`.from_env()`), `RetryPolicy`, `WsConfig`, `ProductId`, `QuoteLevel`, `TradePrint`, `CaucionSymbol`, `ParsedSymbol`, `BymaSettlementQuotes[T]`, `CaucionCurve[T]`, `Instrument`, `InstrumentCatalog`, `ConflatedQuote`, `WsStats`, `StreamEvent`
   - Conflator & async clients: `Conflator` (`ingest_json`, `ingest_json_batch` releasing the GIL, `drain_dirty`, `snapshot`, `byma_settlements`, `caucion_curve`), `MarketDataClient` (`fetch_catalog`, `fetch_instruments_all`, `fetch_instruments_details`, `stream`), `MarketDataStream` (`async with`, `async for`, `start`, `subscribe`, `subscribe_products`, `wait_dirty`, `drain_dirty`, `snapshot`, `get_quote`, `byma_settlements`, `caucion_curve`, `stats`, `pruned_products`, `drain_events`, `is_closed`, `close`)
 
-### Post-MVP / Pre-Release Notes
-- `v0.1.x` scope is complete for Market Data (`ORDER_ROUTING_ENABLED = false`); optional pre-release hardening covers local `cargo-fuzz` campaigns and manual opt-in reMarkets smoke verification.
+### Release Notes (v0.1.0)
+- `v0.1.x` scope is strictly Market Data only (`ORDER_ROUTING_ENABLED = false`); validated offline via Rust + Python 3.12 & 3.14 CI and manually smoke-checked against reMarkets (`REMARKET`) via opt-in local checks.
 
 ## Non-Negotiable Invariants
 1. **Market Data only (`0.1.x`)**: No order submission, cancellation, replacement, or execution reports.
@@ -46,5 +46,6 @@ cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings 
 cargo bench -p xoms-core --bench market_data_bench -- --warm-up-time 0.2 --measurement-time 0.5
 uv sync --extra dev && uv run ruff check . && uv run mypy && uv run pytest -q && uv run python examples/adapter_pattern.py
 uv run python benchmarks/bench_pyxoms.py
+uv run python benchmarks/compare_pure_python.py
 ./scripts/ci-local.sh
 ```

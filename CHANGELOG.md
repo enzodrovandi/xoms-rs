@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-29
+
 ### Added
 - Stage 0 workspace and governance bootstrap (`xoms-core` + `pyxoms` ABI3 Python bindings).
 - Dual license (`MIT OR Apache-2.0`), `cargo-deny` policy, `CONTRIBUTING.md`, `SECURITY.md`, and issue/PR templates.
@@ -33,5 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Cancel-safe `WsControl` (`Subscribe`, `Shutdown`) and unified `WsClient::drive_next_event` in `xoms-core`.
   - Modular PyO3 (`abi3-py312`) extension (`crates/pyxoms/src/`) exposing redacted exceptions (`XomsError` hierarchy), frozen `Decimal`/UTC domain & config objects (`Credentials`, `XomsConfig`, `WsConfig`, `RetryPolicy`, `ProductId`, `ParsedSymbol`, `CaucionSymbol`, `BymaSettlementQuotes`, `CaucionCurve`, `Instrument`, `InstrumentCatalog`, `ConflatedQuote`, `WsStats`, `StreamEvent`), GIL-releasing `Conflator`, `MarketDataClient`, and background-Tokio `MarketDataStream` with strictly lazy, cancellation-safe `asyncio` coroutines (`_resolve_future` checking `done()` on the event-loop thread).
   - Strict `.pyi` stub parity (`python/pyxoms/_pyxoms.pyi`) passing `mypy --strict` and offline FFI test suite (`pytest` across Python 3.12 & 3.14) covering GIL release, `Task.cancel()`, unawaited coroutine laziness, 5,000-frame conflation bursts, and anti-batch-poisoning.
-  - `criterion` micro-benchmarks (`crates/xoms-core/benches/market_data_bench.rs`) and Python throughput/latency benchmarks (`benchmarks/bench_pyxoms.py`), plus updated `examples/adapter_pattern.py`.
+  - `criterion` micro-benchmarks (`crates/xoms-core/benches/market_data_bench.rs`), Python throughput/latency benchmarks (`benchmarks/bench_pyxoms.py`), and synthetic pure-Python vs `pyxoms` comparison benchmark (`benchmarks/compare_pure_python.py`), plus updated `examples/adapter_pattern.py`.
   - Manual opt-in `REMARKET`-only smoke checks (`crates/xoms-core/tests/remarkets_smoke.rs` `#[ignore]` and `examples/remarkets_smoke.py`) reading local `.env` outside git without logging secrets or real market quotes.
+
+### Security
+- Market Data only (`ORDER_ROUTING_ENABLED = false`): order-routing endpoints are intentionally omitted in `v0.1.x`.
+- Pure `rustls` TLS (`openssl-sys` banned via `deny.toml`), HTTPS-only REST with redirects disabled, and `wss://`-only WebSockets with bounded connect timeouts.
+- Environment host guards isolating `REMARKET` from live endpoints, redacted `SecretString` credentials/tokens, and `#![forbid(unsafe_code)]` across workspace crates.
+
+[Unreleased]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/enzodrovandi/xoms-rs/releases/tag/v0.1.0
