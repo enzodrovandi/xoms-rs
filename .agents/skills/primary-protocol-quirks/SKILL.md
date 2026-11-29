@@ -30,9 +30,9 @@ Load this skill before implementing or modifying Primary/xOMS authentication, ca
 | `status: ERROR` missing product | Deduplicate `smd` products preserving order; parse `<SYM>:<MKT>`, prune ONLY if present in `requested_set` (route unrequested symbols to `ServerError`), resend remaining batch symbols without dropping WS, and clear stale queued outbound frames if a socket write fails. |
 | `WS auth & reconnect` | Fail fast on REST `AuthError::Unauthorized` (never backoff-loop invalid credentials); on WS HTTP `401` (`WsTransportError::Unauthorized`), perform a single `invalidate_if_matches` + refresh before backoff; apply bounded WS connect timeouts (`DEFAULT_WS_CONNECT_TIMEOUT`). |
 | `timestamp` field type | Parse ISO-8601 strings and numeric epochs in seconds, ms, us, or ns into UTC. |
-| Environment vs URL mismatch | Abort `REMARKET` when URLs lack `remarkets`; abort broker live profiles when URLs contain `remarkets`. |
+| Environment vs URL mismatch | Abort `REMARKET` when URLs lack a `remarkets` DNS host label; abort broker live profiles when URLs contain a `remarkets` DNS host label. |
 | `REST /auth/getToken` refresh | Cache `X-Auth-Token` for 50m on monotonic `Clock` behind an async mutex (single-flight); on `401` use `invalidate_if_matches` so stale `401`s never wipe a freshly rotated token. |
-| `REST catalog` (`/all`, `/details`) | Accept top-level arrays or `instruments`/`data`/`securities` envelopes; reject `status: "ERROR"`; skip `null`/blank entries; decode numeric fields via `RawValue` -> `Decimal` (treating `""` as `None`); keep `Instrument.parsed: Option<ParsedSymbol>` so unrecognized `MERV` rows do not fail the catalog. |
+| `REST catalog` (`/all`, `/details`) | Accept top-level arrays or `instruments`/`data`/`securities` envelopes; reject `status: "ERROR"`; skip `null`/blank/malformed rows resiliently (tracking `skipped_count`); decode numeric fields via `RawValue` -> `Decimal` (treating `""` as `None`); keep `Instrument.parsed: Option<ParsedSymbol>` so unrecognized `MERV` rows do not fail the catalog. |
 | `REST 429 / 5xx` retries | Use bounded retries with an injectable `Sleeper` (`FakeSleeper` advancing `FakeClock` in tests) and re-check `AuthManager::get_token()` before each retry in case the 50m TTL expired during backoff. |
 
 ## Execution Steps

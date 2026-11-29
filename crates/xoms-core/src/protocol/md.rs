@@ -1,5 +1,6 @@
 //! Dual-format `Md` (Market Data) inbound message parser using exact `Decimal` precision.
 
+use std::borrow::Cow;
 use std::str::FromStr;
 
 use jiff::Timestamp;
@@ -64,12 +65,12 @@ impl MarketDataMessage {
     /// Returns [`ProtocolError`] if JSON is malformed, required fields are missing,
     /// decimals or timestamps are invalid, or the symbol is malformed.
     pub fn from_json(payload: &str) -> Result<Self, ProtocolError> {
-        let frame: RawMdFrame = serde_json::from_str(payload)
+        let frame: RawMdFrame<'_> = serde_json::from_str(payload)
             .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
         Self::from_raw_frame(frame)
     }
 
-    pub(crate) fn from_raw_frame(frame: RawMdFrame) -> Result<Self, ProtocolError> {
+    pub(crate) fn from_raw_frame<'a>(frame: RawMdFrame<'a>) -> Result<Self, ProtocolError> {
         let msg_type = frame.msg_type.ok_or(ProtocolError::MissingField("type"))?;
         if !msg_type.eq_ignore_ascii_case("Md") {
             return Err(ProtocolError::InvalidField {
@@ -81,13 +82,13 @@ impl MarketDataMessage {
         let ts_raw = frame
             .timestamp
             .ok_or(ProtocolError::MissingField("timestamp"))?;
-        let timestamp = parse_timestamp_raw(&ts_raw)?;
+        let timestamp = parse_timestamp_raw(ts_raw)?;
 
         let inst_raw = frame
             .instrument_id
             .filter(|r| !is_raw_null(r))
             .ok_or(ProtocolError::MissingField("instrumentId"))?;
-        let raw_inst: RawInstrumentId = serde_json::from_str(inst_raw.get())
+        let raw_inst: RawInstrumentId<'_> = serde_json::from_str(inst_raw.get())
             .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
         let raw_symbol = raw_inst
             .symbol
@@ -95,8 +96,8 @@ impl MarketDataMessage {
         let market_id = raw_inst
             .market_id
             .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_MARKET_ID.to_owned());
-        let instrument = ProductId::new(raw_symbol, market_id)?;
+            .map_or_else(|| DEFAULT_MARKET_ID.to_owned(), Cow::into_owned);
+        let instrument = ProductId::new(raw_symbol.into_owned(), market_id)?;
         let parsed_symbol = ParsedSymbol::parse(&instrument.symbol).ok();
 
         let mut msg = Self {
@@ -124,7 +125,7 @@ impl MarketDataMessage {
             return Ok(msg);
         };
 
-        let md_obj: RawMarketDataObject = serde_json::from_str(md_raw.get())
+        let md_obj: RawMarketDataObject<'_> = serde_json::from_str(md_raw.get())
             .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
 
         if let Some(entries) = md_obj.entries {
@@ -165,111 +166,125 @@ impl MarketDataMessage {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RawMdFrame {
-    #[serde(rename = "type")]
-    pub(crate) msg_type: Option<String>,
-    pub(crate) timestamp: Option<Box<RawValue>>,
-    pub(crate) instrument_id: Option<Box<RawValue>>,
-    pub(crate) market_data: Option<Box<RawValue>>,
+pub(crate) struct RawMdFrame<'a> {
+    #[serde(rename = "type", borrow)]
+    pub(crate) msg_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    pub(crate) timestamp: Option<&'a RawValue>,
+    #[serde(borrow)]
+    pub(crate) instrument_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    pub(crate) market_data: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawInstrumentId {
-    symbol: Option<String>,
-    market_id: Option<String>,
+struct RawInstrumentId<'a> {
+    #[serde(borrow)]
+    symbol: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    market_id: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
-struct RawMarketDataObject {
-    entries: Option<Vec<RawLegacyEntry>>,
-    #[serde(rename = "BI")]
-    bi: Option<Box<RawValue>>,
-    #[serde(rename = "OF")]
-    of: Option<Box<RawValue>>,
-    #[serde(rename = "LA")]
-    la: Option<Box<RawValue>>,
-    #[serde(rename = "IV")]
-    iv: Option<Box<RawValue>>,
-    #[serde(rename = "OP")]
-    op: Option<Box<RawValue>>,
-    #[serde(rename = "CL")]
-    cl: Option<Box<RawValue>>,
-    #[serde(rename = "SE")]
-    se: Option<Box<RawValue>>,
-    #[serde(rename = "OI")]
-    oi: Option<Box<RawValue>>,
-    #[serde(rename = "EV")]
-    ev: Option<Box<RawValue>>,
-    #[serde(rename = "NV")]
-    nv: Option<Box<RawValue>>,
-    #[serde(rename = "TV")]
-    tv: Option<Box<RawValue>>,
-    #[serde(rename = "HI")]
-    hi: Option<Box<RawValue>>,
-    #[serde(rename = "LO")]
-    lo: Option<Box<RawValue>>,
+struct RawMarketDataObject<'a> {
+    #[serde(borrow)]
+    entries: Option<Vec<RawLegacyEntry<'a>>>,
+    #[serde(rename = "BI", borrow)]
+    bi: Option<&'a RawValue>,
+    #[serde(rename = "OF", borrow)]
+    of: Option<&'a RawValue>,
+    #[serde(rename = "LA", borrow)]
+    la: Option<&'a RawValue>,
+    #[serde(rename = "IV", borrow)]
+    iv: Option<&'a RawValue>,
+    #[serde(rename = "OP", borrow)]
+    op: Option<&'a RawValue>,
+    #[serde(rename = "CL", borrow)]
+    cl: Option<&'a RawValue>,
+    #[serde(rename = "SE", borrow)]
+    se: Option<&'a RawValue>,
+    #[serde(rename = "OI", borrow)]
+    oi: Option<&'a RawValue>,
+    #[serde(rename = "EV", borrow)]
+    ev: Option<&'a RawValue>,
+    #[serde(rename = "NV", borrow)]
+    nv: Option<&'a RawValue>,
+    #[serde(rename = "TV", borrow)]
+    tv: Option<&'a RawValue>,
+    #[serde(rename = "HI", borrow)]
+    hi: Option<&'a RawValue>,
+    #[serde(rename = "LO", borrow)]
+    lo: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
-struct RawLevel {
-    price: Option<Box<RawValue>>,
-    size: Option<Box<RawValue>>,
+struct RawLevel<'a> {
+    #[serde(borrow)]
+    price: Option<&'a RawValue>,
+    #[serde(borrow)]
+    size: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
-struct RawTrade {
-    price: Option<Box<RawValue>>,
-    size: Option<Box<RawValue>>,
-    date: Option<Box<RawValue>>,
+struct RawTrade<'a> {
+    #[serde(borrow)]
+    price: Option<&'a RawValue>,
+    #[serde(borrow)]
+    size: Option<&'a RawValue>,
+    #[serde(borrow)]
+    date: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
-struct RawMetric {
-    price: Option<Box<RawValue>>,
-    size: Option<Box<RawValue>>,
+struct RawMetric<'a> {
+    #[serde(borrow)]
+    price: Option<&'a RawValue>,
+    #[serde(borrow)]
+    size: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
-struct RawLegacyEntry {
-    #[serde(rename = "type", alias = "mdEntryType")]
-    entry_type: Option<String>,
-    #[serde(alias = "px")]
-    price: Option<Box<RawValue>>,
-    #[serde(alias = "sz")]
-    size: Option<Box<RawValue>>,
-    date: Option<Box<RawValue>>,
+struct RawLegacyEntry<'a> {
+    #[serde(rename = "type", alias = "mdEntryType", borrow)]
+    entry_type: Option<Cow<'a, str>>,
+    #[serde(alias = "px", borrow)]
+    price: Option<&'a RawValue>,
+    #[serde(alias = "sz", borrow)]
+    size: Option<&'a RawValue>,
+    #[serde(borrow)]
+    date: Option<&'a RawValue>,
 }
 
-fn apply_object_fields(
+fn apply_object_fields<'a>(
     msg: &mut MarketDataMessage,
-    obj: RawMarketDataObject,
+    obj: RawMarketDataObject<'a>,
 ) -> Result<(), ProtocolError> {
-    msg.has_bids = obj.bi.as_deref().is_some_and(|rv| !is_raw_null(rv));
-    msg.has_offers = obj.of.as_deref().is_some_and(|rv| !is_raw_null(rv));
-    msg.bids = parse_book_levels("BI", obj.bi.as_deref())?;
-    msg.offers = parse_book_levels("OF", obj.of.as_deref())?;
+    msg.has_bids = obj.bi.is_some_and(|rv| !is_raw_null(rv));
+    msg.has_offers = obj.of.is_some_and(|rv| !is_raw_null(rv));
+    msg.bids = parse_book_levels("BI", obj.bi)?;
+    msg.offers = parse_book_levels("OF", obj.of)?;
 
-    let la_trade = parse_trade_print("LA", obj.la.as_deref())?;
-    let iv_trade = parse_trade_print("IV", obj.iv.as_deref())?;
+    let la_trade = parse_trade_print("LA", obj.la)?;
+    let iv_trade = parse_trade_print("IV", obj.iv)?;
     msg.index_value = iv_trade.as_ref().map(|t| t.price);
     msg.last = la_trade.or(iv_trade);
 
-    msg.open = parse_scalar_metric("OP", false, obj.op.as_deref())?;
-    msg.close = parse_scalar_metric("CL", false, obj.cl.as_deref())?;
-    msg.settlement_price = parse_scalar_metric("SE", false, obj.se.as_deref())?;
-    msg.open_interest = parse_scalar_metric("OI", true, obj.oi.as_deref())?;
-    msg.effective_volume = parse_scalar_metric("EV", true, obj.ev.as_deref())?;
-    msg.nominal_volume = parse_scalar_metric("NV", true, obj.nv.as_deref())?;
-    msg.trade_volume = parse_scalar_metric("TV", true, obj.tv.as_deref())?;
-    msg.high = parse_scalar_metric("HI", false, obj.hi.as_deref())?;
-    msg.low = parse_scalar_metric("LO", false, obj.lo.as_deref())?;
+    msg.open = parse_scalar_metric("OP", false, obj.op)?;
+    msg.close = parse_scalar_metric("CL", false, obj.cl)?;
+    msg.settlement_price = parse_scalar_metric("SE", false, obj.se)?;
+    msg.open_interest = parse_scalar_metric("OI", true, obj.oi)?;
+    msg.effective_volume = parse_scalar_metric("EV", true, obj.ev)?;
+    msg.nominal_volume = parse_scalar_metric("NV", true, obj.nv)?;
+    msg.trade_volume = parse_scalar_metric("TV", true, obj.tv)?;
+    msg.high = parse_scalar_metric("HI", false, obj.hi)?;
+    msg.low = parse_scalar_metric("LO", false, obj.lo)?;
     Ok(())
 }
 
-fn apply_legacy_entries(
+fn apply_legacy_entries<'a>(
     msg: &mut MarketDataMessage,
-    entries: Vec<RawLegacyEntry>,
+    entries: Vec<RawLegacyEntry<'a>>,
 ) -> Result<(), ProtocolError> {
     let mut la_trade: Option<TradePrint> = None;
     let mut iv_trade: Option<TradePrint> = None;
@@ -279,9 +294,9 @@ fn apply_legacy_entries(
             .entry_type
             .ok_or(ProtocolError::MissingField("entries[].type"))?;
         let kind = MdEntry::from_str(&code_str)?;
-        let price_raw = entry.price.as_deref().filter(|r| !is_raw_null(r));
-        let size_raw = entry.size.as_deref().filter(|r| !is_raw_null(r));
-        let date_raw = entry.date.as_deref().filter(|r| !is_raw_null(r));
+        let price_raw = entry.price.filter(|r| !is_raw_null(r));
+        let size_raw = entry.size.filter(|r| !is_raw_null(r));
+        let date_raw = entry.date.filter(|r| !is_raw_null(r));
 
         match kind {
             MdEntry::Bi => {
@@ -376,7 +391,7 @@ fn parse_book_levels(
     };
     let trimmed = rv.get().trim();
     if trimmed.starts_with('[') {
-        let levels: Vec<Option<RawLevel>> = serde_json::from_str(trimmed)
+        let levels: Vec<Option<RawLevel<'_>>> = serde_json::from_str(trimmed)
             .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
         let mut out = Vec::with_capacity(levels.len());
         for lvl in levels.into_iter().flatten() {
@@ -387,7 +402,7 @@ fn parse_book_levels(
         return Ok(out);
     }
     if trimmed.starts_with('{') {
-        let lvl: RawLevel = serde_json::from_str(trimmed)
+        let lvl: RawLevel<'_> = serde_json::from_str(trimmed)
             .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
         return Ok(convert_raw_level(field, lvl)?.into_iter().collect());
     }
@@ -397,16 +412,16 @@ fn parse_book_levels(
     })
 }
 
-fn convert_raw_level(
+fn convert_raw_level<'a>(
     field: &'static str,
-    lvl: RawLevel,
+    lvl: RawLevel<'a>,
 ) -> Result<Option<QuoteLevel>, ProtocolError> {
-    let Some(price_raw) = lvl.price.as_deref().filter(|r| !is_raw_null(r)) else {
+    let Some(price_raw) = lvl.price.filter(|r| !is_raw_null(r)) else {
         return Ok(None);
     };
     Ok(Some(QuoteLevel {
         price: parse_decimal_raw(field, price_raw)?,
-        size: parse_optional_decimal_raw(field, lvl.size.as_deref())?,
+        size: parse_optional_decimal_raw(field, lvl.size)?,
     }))
 }
 
@@ -419,20 +434,19 @@ fn parse_trade_print(
     };
     let trimmed = rv.get().trim();
     if trimmed.starts_with('{') {
-        let trade: RawTrade = serde_json::from_str(trimmed)
+        let trade: RawTrade<'_> = serde_json::from_str(trimmed)
             .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
-        let Some(price_raw) = trade.price.as_deref().filter(|r| !is_raw_null(r)) else {
+        let Some(price_raw) = trade.price.filter(|r| !is_raw_null(r)) else {
             return Ok(None);
         };
         let date = trade
             .date
-            .as_deref()
             .filter(|r| !is_raw_null(r))
             .map(parse_timestamp_raw)
             .transpose()?;
         return Ok(Some(TradePrint {
             price: parse_decimal_raw(field, price_raw)?,
-            size: parse_optional_decimal_raw(field, trade.size.as_deref())?,
+            size: parse_optional_decimal_raw(field, trade.size)?,
             date,
         }));
     }
@@ -453,12 +467,12 @@ fn parse_scalar_metric(
     };
     let trimmed = rv.get().trim();
     if trimmed.starts_with('{') {
-        let metric: RawMetric = serde_json::from_str(trimmed)
+        let metric: RawMetric<'_> = serde_json::from_str(trimmed)
             .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
         let (primary, fallback) = if prefer_size {
-            (metric.size.as_deref(), metric.price.as_deref())
+            (metric.size, metric.price)
         } else {
-            (metric.price.as_deref(), metric.size.as_deref())
+            (metric.price, metric.size)
         };
         let chosen = primary
             .filter(|r| !is_raw_null(r))

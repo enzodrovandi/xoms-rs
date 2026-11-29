@@ -81,6 +81,7 @@ pub struct XomsConfig {
 
 impl XomsConfig {
     /// Wraps an already-validated [`CoreXomsConfig`].
+    #[cfg(feature = "testing")]
     #[must_use]
     pub(crate) fn from_core(inner: CoreXomsConfig) -> Self {
         Self { inner }
@@ -904,6 +905,11 @@ impl InstrumentCatalog {
     #[getter]
     fn is_empty(&self) -> bool {
         self.inner.is_empty()
+    }
+
+    #[getter]
+    fn skipped_count(&self) -> usize {
+        self.inner.skipped_count()
     }
 
     fn instruments(&self) -> Vec<Instrument> {

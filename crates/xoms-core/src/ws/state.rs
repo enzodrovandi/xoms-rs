@@ -5,7 +5,6 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::config::AuthToken;
-use crate::conflation::Conflator;
 use crate::error::{AuthError, ProtocolError, WsError};
 use crate::protocol::error_frame::{parse_inbound_frame, InboundFrame, ProtocolErrorFrame};
 use crate::protocol::md::MarketDataMessage;
@@ -120,7 +119,7 @@ pub enum WsNotification {
         /// Redacted transport disconnect reason.
         reason: WsTransportError,
     },
-    /// Validated inbound `Md` message (already merged into internal [`Conflator`]).
+    /// Validated inbound `Md` message.
     MarketData(Box<MarketDataMessage>),
     /// Server reported a missing/unlisted product; pruned from active batches without dropping WS.
     ProductPruned {
@@ -149,7 +148,7 @@ pub struct WsStepOutput {
 }
 
 /// Cumulative counters tracked by [`WsEngine`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WsStats {
     /// Total successful WebSocket handshakes completed.
     pub connections_established: u64,
@@ -157,7 +156,7 @@ pub struct WsStats {
     pub reconnects_scheduled: u64,
     /// Total text frames processed by the engine.
     pub frames_received: u64,
-    /// Total valid `Md` frames decoded and ingested into the conflator.
+    /// Total valid `Md` frames decoded.
     pub md_frames_processed: u64,
     /// Total malformed inbound text frames ignored safely.
     pub malformed_frames: u64,
@@ -174,7 +173,7 @@ struct ActiveBatch {
 }
 
 /// Pure Sans-I/O WebSocket engine managing subscription batching, anti-batch-poisoning,
-/// reconnect backoff, token refresh coordination, heartbeats, and conflated state.
+/// reconnect backoff, token refresh coordination, and heartbeats.
 pub struct WsEngine {
     config: WsConfig,
     state: WsState,
@@ -189,7 +188,6 @@ pub struct WsEngine {
     connected_at: Option<Duration>,
     last_activity_at: Option<Duration>,
     last_ping_sent_at: Option<Duration>,
-    conflator: Conflator,
     stats: WsStats,
 }
 
@@ -216,7 +214,6 @@ impl WsEngine {
             connected_at: None,
             last_activity_at: None,
             last_ping_sent_at: None,
-            conflator: Conflator::new(),
             stats: WsStats::default(),
         })
     }
@@ -233,6 +230,10 @@ impl WsEngine {
         &self.state
     }
 
+    pub(crate) fn current_token(&self) -> Option<&AuthToken> {
+        self.current_token.as_ref()
+    }
+
     /// Returns all requested products in insertion order.
     #[must_use]
     pub fn requested_products(&self) -> &[ProductId] {
@@ -243,17 +244,6 @@ impl WsEngine {
     #[must_use]
     pub fn pruned_products(&self) -> &BTreeSet<ProductId> {
         &self.pruned_products
-    }
-
-    /// Returns a shared reference to the stateful [`Conflator`].
-    #[must_use]
-    pub fn conflator(&self) -> &Conflator {
-        &self.conflator
-    }
-
-    /// Returns a mutable reference to the stateful [`Conflator`] (for draining dirty quotes).
-    pub fn conflator_mut(&mut self) -> &mut Conflator {
-        &mut self.conflator
     }
 
     /// Returns cumulative engine counters.
@@ -469,9 +459,7 @@ impl WsEngine {
 
         match parse_inbound_frame(payload) {
             Ok(InboundFrame::MarketData(msg)) => {
-                self.reconnect_attempt = 0;
                 self.stats.md_frames_processed = self.stats.md_frames_processed.saturating_add(1);
-                self.conflator.ingest(&msg);
                 output.notifications.push(WsNotification::MarketData(msg));
             }
             Ok(InboundFrame::Error(err_frame)) => {
@@ -543,7 +531,7 @@ impl WsEngine {
             self.on_session_ended(now_monotonic);
             output.commands.push(WsCommand::CloseConnection);
             output.notifications.push(WsNotification::Disconnected {
-                reason: WsTransportError::Receive,
+                reason: WsTransportError::IdleTimeout,
             });
             self.schedule_reconnect(output);
             return;
@@ -865,7 +853,7 @@ mod tests {
         assert_eq!(
             idle.notifications,
             vec![WsNotification::Disconnected {
-                reason: WsTransportError::Receive
+                reason: WsTransportError::IdleTimeout
             }]
         );
     }
@@ -903,5 +891,130 @@ mod tests {
         assert!(sent_frames[0].contains("MERV - XMEV - SYNB30 - 72hs"));
         assert!(sent_frames[1].contains(r#""entries":["IV","LA","OP","CL","HI","LO"]"#));
         assert!(sent_frames[1].contains("DLR/SPOT"));
+    }
+
+    #[test]
+    fn flapping_sessions_receiving_md_do_not_reset_reconnect_budget_before_healthy_threshold() {
+        let cfg = WsConfig {
+            healthy_session_threshold: Duration::from_secs(30),
+            backoff: BackoffPolicy {
+                initial_delay: Duration::from_millis(500),
+                max_delay: Duration::from_secs(10),
+                jitter_ratio_pct: 0,
+                max_reconnect_attempts: Some(2),
+            },
+            ..WsConfig::default()
+        };
+        let mut engine = WsEngine::new(cfg).unwrap();
+        let md_frame = r#"{"type":"Md","timestamp":1700000000,"instrumentId":{"symbol":"SYNA","marketId":"ROFX"},"marketData":{"LA":{"price":100.0}}}"#;
+
+        // Session 0: short session (5s < 30s) receives Md, then drops -> attempt 0 scheduled.
+        engine.handle_event(WsEvent::Start, Duration::ZERO);
+        engine.handle_event(WsEvent::AuthSucceeded(tok("t1")), Duration::ZERO);
+        engine.handle_event(WsEvent::Connected, Duration::ZERO);
+        let md0 = engine.handle_event(
+            WsEvent::FrameReceived(md_frame.to_owned()),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(
+            md0.notifications.as_slice(),
+            [WsNotification::MarketData(_)]
+        ));
+        let d0 = engine.handle_event(
+            WsEvent::Disconnected {
+                reason: WsTransportError::Receive,
+            },
+            Duration::from_secs(5),
+        );
+        assert!(matches!(
+            d0.commands.as_slice(),
+            [WsCommand::ScheduleReconnect { attempt: 0, delay }]
+                if *delay == Duration::from_millis(500)
+        ));
+
+        // Session 1: another short session receives Md, then drops -> attempt 1 scheduled (1000ms).
+        engine.handle_event(WsEvent::BackoffElapsed, Duration::from_secs(6));
+        engine.handle_event(WsEvent::AuthSucceeded(tok("t2")), Duration::from_secs(6));
+        engine.handle_event(WsEvent::Connected, Duration::from_secs(6));
+        engine.handle_event(
+            WsEvent::FrameReceived(md_frame.to_owned()),
+            Duration::from_secs(7),
+        );
+        let d1 = engine.handle_event(
+            WsEvent::Disconnected {
+                reason: WsTransportError::Receive,
+            },
+            Duration::from_secs(10),
+        );
+        assert!(matches!(
+            d1.commands.as_slice(),
+            [WsCommand::ScheduleReconnect { attempt: 1, delay }]
+                if *delay == Duration::from_secs(1)
+        ));
+
+        // Session 2: short session receives Md -> exhausts max_reconnect_attempts = 2.
+        engine.handle_event(WsEvent::BackoffElapsed, Duration::from_secs(11));
+        engine.handle_event(WsEvent::AuthSucceeded(tok("t3")), Duration::from_secs(11));
+        engine.handle_event(WsEvent::Connected, Duration::from_secs(11));
+        engine.handle_event(
+            WsEvent::FrameReceived(md_frame.to_owned()),
+            Duration::from_secs(12),
+        );
+        let d2 = engine.handle_event(
+            WsEvent::Disconnected {
+                reason: WsTransportError::Receive,
+            },
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            *engine.state(),
+            WsState::Failed(WsFailureReason::ReconnectExhausted { attempts: 2 })
+        );
+        assert!(matches!(
+            d2.notifications.as_slice(),
+            [
+                WsNotification::Disconnected { .. },
+                WsNotification::FatalError(WsError::ReconnectExhausted { attempts: 2 })
+            ]
+        ));
+
+        // Healthy session (>= 30s) DOES reset reconnect_attempt to 0 on disconnect.
+        let cfg_healthy = WsConfig {
+            healthy_session_threshold: Duration::from_secs(30),
+            backoff: BackoffPolicy {
+                initial_delay: Duration::from_millis(500),
+                max_delay: Duration::from_secs(10),
+                jitter_ratio_pct: 0,
+                max_reconnect_attempts: Some(2),
+            },
+            ..WsConfig::default()
+        };
+        let mut healthy_engine = WsEngine::new(cfg_healthy).unwrap();
+        healthy_engine.handle_event(WsEvent::Start, Duration::ZERO);
+        healthy_engine.handle_event(WsEvent::AuthSucceeded(tok("t1")), Duration::ZERO);
+        healthy_engine.handle_event(WsEvent::Connected, Duration::ZERO);
+        let short_drop = healthy_engine.handle_event(
+            WsEvent::Disconnected {
+                reason: WsTransportError::Receive,
+            },
+            Duration::from_secs(5),
+        );
+        assert!(matches!(
+            short_drop.commands.as_slice(),
+            [WsCommand::ScheduleReconnect { attempt: 0, .. }]
+        ));
+        healthy_engine.handle_event(WsEvent::BackoffElapsed, Duration::from_secs(6));
+        healthy_engine.handle_event(WsEvent::AuthSucceeded(tok("t2")), Duration::from_secs(6));
+        healthy_engine.handle_event(WsEvent::Connected, Duration::from_secs(6));
+        let healthy_drop = healthy_engine.handle_event(
+            WsEvent::Disconnected {
+                reason: WsTransportError::Receive,
+            },
+            Duration::from_secs(40),
+        );
+        assert!(matches!(
+            healthy_drop.commands.as_slice(),
+            [WsCommand::ScheduleReconnect { attempt: 0, .. }]
+        ));
     }
 }

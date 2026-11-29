@@ -21,6 +21,7 @@ use xoms_core::ws::{WsConnection, WsFuture, WsMessage, WsTransport, WsTransportE
 use crate::client::MarketDataClient;
 use crate::convert::parse_symbol_products;
 use crate::errors::config_err;
+use crate::runtime::spawn_lazy_coro;
 use crate::stream::{MarketDataStream, StreamFactory};
 use crate::types::{RetryPolicy, WsConfig, XomsConfig};
 
@@ -82,6 +83,8 @@ impl SyntheticGate {
 
 struct SyntheticHttpTransport {
     auth_status: u16,
+    http_status: u16,
+    retry_after_secs: Option<u64>,
     catalog_json: String,
     details_json: Option<String>,
     wait_gate: Option<Arc<GateInner>>,
@@ -91,6 +94,8 @@ impl HttpTransport for SyntheticHttpTransport {
     fn send<'a>(&'a self, request: HttpRequest) -> HttpFuture<'a> {
         let path = request.url().path().to_owned();
         let auth_status = self.auth_status;
+        let http_status = self.http_status;
+        let retry_after_secs = self.retry_after_secs;
         let catalog_json = self.catalog_json.clone();
         let details_json = self.details_json.clone();
         let wait_gate = self.wait_gate.clone();
@@ -110,6 +115,13 @@ impl HttpTransport for SyntheticHttpTransport {
                 gate.wait().await;
             }
             if path.ends_with(INSTRUMENTS_ALL_PATH) {
+                if http_status != 200 {
+                    let headers = match retry_after_secs {
+                        Some(secs) => vec![("Retry-After".to_owned(), secs.to_string())],
+                        None => Vec::new(),
+                    };
+                    return Ok(HttpResponse::new(http_status, headers, Vec::new()));
+                }
                 return Ok(HttpResponse::new(
                     200,
                     [("", ""); 0],
@@ -170,6 +182,7 @@ impl WsConnection for GatedWsConnection {
 
 struct GatedWsTransport {
     conns: Mutex<VecDeque<GatedConnSpec>>,
+    connect_gate: Option<Arc<GateInner>>,
 }
 
 impl WsTransport for GatedWsTransport {
@@ -179,7 +192,11 @@ impl WsTransport for GatedWsTransport {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front();
+        let connect_gate = self.connect_gate.clone();
         Box::pin(async move {
+            if let Some(gate) = connect_gate {
+                gate.wait().await;
+            }
             let Some(spec) = next else {
                 return Err(WsTransportError::Connect);
             };
@@ -208,13 +225,18 @@ fn synthetic_core_config() -> PyResult<CoreXomsConfig> {
     catalog_json,
     *,
     auth_status=200,
+    http_status=200,
+    retry_after_secs=None,
     details_json=None,
     wait_gate=None,
     max_retries=1,
 ))]
+#[allow(clippy::too_many_arguments)]
 fn create_synthetic_client(
     catalog_json: String,
     auth_status: u16,
+    http_status: u16,
+    retry_after_secs: Option<u64>,
     details_json: Option<String>,
     wait_gate: Option<&SyntheticGate>,
     max_retries: u32,
@@ -222,6 +244,8 @@ fn create_synthetic_client(
     let py_cfg = XomsConfig::from_core(synthetic_core_config()?);
     let http: Arc<dyn HttpTransport> = Arc::new(SyntheticHttpTransport {
         auth_status,
+        http_status,
+        retry_after_secs,
         catalog_json,
         details_json,
         wait_gate: wait_gate.map(|g| Arc::clone(&g.inner)),
@@ -244,6 +268,7 @@ fn create_synthetic_client(
     symbols=None,
     auth_status=200,
     ws_config=None,
+    connect_gate=None,
     wait_gate_before_frames=None,
     hold_open_gate=None,
     reconnect_frames=None,
@@ -254,6 +279,7 @@ fn create_synthetic_stream(
     symbols: Option<Vec<String>>,
     auth_status: u16,
     ws_config: Option<&WsConfig>,
+    connect_gate: Option<&SyntheticGate>,
     wait_gate_before_frames: Option<&SyntheticGate>,
     hold_open_gate: Option<&SyntheticGate>,
     reconnect_frames: Option<Vec<String>>,
@@ -261,6 +287,8 @@ fn create_synthetic_stream(
     let config = synthetic_core_config()?;
     let http: Arc<dyn HttpTransport> = Arc::new(SyntheticHttpTransport {
         auth_status,
+        http_status: 200,
+        retry_after_secs: None,
         catalog_json: "[]".to_owned(),
         details_json: None,
         wait_gate: None,
@@ -302,6 +330,7 @@ fn create_synthetic_stream(
 
     let ws_transport: Arc<dyn WsTransport> = Arc::new(GatedWsTransport {
         conns: Mutex::new(conns),
+        connect_gate: connect_gate.map(|g| Arc::clone(&g.inner)),
     });
 
     let core_ws_config = ws_config.map(|cfg| cfg.to_core()).unwrap_or_default();
@@ -319,12 +348,26 @@ fn create_synthetic_stream(
     ))
 }
 
+#[pyfunction]
+fn trigger_async_panic(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    spawn_lazy_coro(
+        py,
+        async move {
+            panic!("synthetic panic for async bridge test");
+            #[allow(unreachable_code)]
+            Ok::<(), PyErr>(())
+        },
+        |py, ()| Ok(py.None()),
+    )
+}
+
 /// Registers the private `_testing` submodule inside `_pyxoms`.
 pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "_testing")?;
     sub.add_class::<SyntheticGate>()?;
     sub.add_function(wrap_pyfunction!(create_synthetic_client, &sub)?)?;
     sub.add_function(wrap_pyfunction!(create_synthetic_stream, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(trigger_async_panic, &sub)?)?;
     parent.add_submodule(&sub)?;
     Ok(())
 }

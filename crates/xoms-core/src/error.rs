@@ -166,6 +166,10 @@ pub enum AuthError {
 /// Error messages intentionally exclude credentials, auth tokens, headers, and bodies.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RestError {
+    /// Failed to initialize the underlying HTTP client.
+    #[error("REST HTTP client initialization failed")]
+    ClientBuild,
+
     /// Failed to obtain or refresh an authentication token.
     #[error(transparent)]
     Auth(#[from] AuthError),
@@ -259,11 +263,40 @@ pub(crate) fn is_tls_error_chain(err: &(dyn std::error::Error + 'static)) -> boo
             || msg.contains("rustls")
             || msg.contains("certificate")
             || msg.contains("webpki")
-            || msg.contains("handshake")
+            || msg.contains("tls handshake")
+            || msg.contains("ssl")
         {
             return true;
         }
         current = node.source();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+
+    use super::is_tls_error_chain;
+
+    #[derive(Debug)]
+    struct MsgErr(&'static str);
+
+    impl fmt::Display for MsgErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for MsgErr {}
+
+    #[test]
+    fn tls_error_chain_avoids_false_positive_on_non_tls_handshake() {
+        assert!(!is_tls_error_chain(&MsgErr("http handshake failed")));
+        assert!(!is_tls_error_chain(&MsgErr(
+            "websocket handshake timed out"
+        )));
+        assert!(is_tls_error_chain(&MsgErr("tls handshake eof")));
+        assert!(is_tls_error_chain(&MsgErr("unexpected SSL alert")));
+    }
 }

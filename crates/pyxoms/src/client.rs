@@ -83,12 +83,10 @@ impl MarketDataClient {
         ws_config: Option<&WsConfig>,
         retry_policy: Option<&RetryPolicy>,
     ) -> PyResult<Self> {
-        let transport: Arc<dyn HttpTransport> =
-            Arc::new(ReqwestTransport::new().map_err(|_| {
-                rest_err(xoms_core::error::RestError::RequestFailed {
-                    path: "/rest".to_owned(),
-                })
-            })?);
+        let transport: Arc<dyn HttpTransport> = Arc::new(
+            ReqwestTransport::new()
+                .map_err(|_| rest_err(xoms_core::error::RestError::ClientBuild))?,
+        );
         let resolved_ws = ws_config
             .cloned()
             .unwrap_or_else(|| WsConfig::from(xoms_core::ws::WsConfig::default()));

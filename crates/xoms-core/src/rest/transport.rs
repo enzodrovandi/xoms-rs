@@ -19,6 +19,9 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default overall request timeout for REST requests.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Default maximum REST response body size (`32 MiB`) buffered in memory.
+pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// Boxed future returned by [`HttpTransport::send`].
 pub type HttpFuture<'a> =
     Pin<Box<dyn Future<Output = Result<HttpResponse, HttpTransportError>> + Send + 'a>>;
@@ -158,6 +161,12 @@ impl HttpResponse {
         &self.body
     }
 
+    /// Consumes this [`HttpResponse`] and returns the owned response body bytes without copying.
+    #[must_use]
+    pub fn into_body(self) -> Vec<u8> {
+        self.body
+    }
+
     /// Returns the response body interpreted as UTF-8.
     ///
     /// # Errors
@@ -201,6 +210,10 @@ pub enum HttpTransportError {
     #[error("TLS error")]
     Tls,
 
+    /// Response body exceeded the configured maximum byte limit.
+    #[error("HTTP response body exceeded maximum allowed size")]
+    ResponseTooLarge,
+
     /// Generic transport failure without exposing URL userinfo, headers, or body.
     #[error("HTTP transport error")]
     Request,
@@ -216,10 +229,12 @@ pub trait HttpTransport: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    max_response_bytes: usize,
 }
 
 impl ReqwestTransport {
-    /// Creates a `rustls`-backed [`ReqwestTransport`] with default timeouts and HTTPS-only policy.
+    /// Creates a `rustls`-backed [`ReqwestTransport`] with default timeouts,
+    /// [`DEFAULT_MAX_RESPONSE_BODY_BYTES`], and HTTPS-only policy.
     ///
     /// # Errors
     ///
@@ -244,12 +259,29 @@ impl ReqwestTransport {
             .timeout(request_timeout)
             .build()
             .map_err(|_| HttpTransportError::ClientBuild)?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
+        })
+    }
+
+    /// Overrides the maximum allowed HTTP response body size in bytes.
+    #[must_use]
+    pub const fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    /// Returns the configured maximum response body size in bytes.
+    #[must_use]
+    pub const fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
     }
 }
 
 impl HttpTransport for ReqwestTransport {
     fn send<'a>(&'a self, request: HttpRequest) -> HttpFuture<'a> {
+        let max_response_bytes = self.max_response_bytes;
         Box::pin(async move {
             let method = match request.method() {
                 HttpMethod::Get => Method::GET,
@@ -265,13 +297,20 @@ impl HttpTransport for ReqwestTransport {
                 header_map.append(header_name, header_value);
             }
 
-            let response = self
+            let mut response = self
                 .client
                 .request(method, request.url().clone())
                 .headers(header_map)
                 .send()
                 .await
                 .map_err(classify_reqwest_error)?;
+
+            if response
+                .content_length()
+                .is_some_and(|len| len > max_response_bytes as u64)
+            {
+                return Err(HttpTransportError::ResponseTooLarge);
+            }
 
             let status = response.status().as_u16();
             let resp_headers = response
@@ -283,11 +322,19 @@ impl HttpTransport for ReqwestTransport {
                         .map(|val| (k.as_str().to_owned(), val.to_owned()))
                 })
                 .collect::<Vec<_>>();
-            let body = response
-                .bytes()
-                .await
-                .map_err(classify_reqwest_error)?
-                .to_vec();
+
+            let initial_cap = response
+                .content_length()
+                .and_then(|len| usize::try_from(len).ok())
+                .unwrap_or(0)
+                .min(max_response_bytes);
+            let mut body = Vec::with_capacity(initial_cap);
+            while let Some(chunk) = response.chunk().await.map_err(classify_reqwest_error)? {
+                if body.len().saturating_add(chunk.len()) > max_response_bytes {
+                    return Err(HttpTransportError::ResponseTooLarge);
+                }
+                body.extend_from_slice(&chunk);
+            }
 
             Ok(HttpResponse::new(status, resp_headers, body))
         })
@@ -429,7 +476,16 @@ mod tests {
 
     #[test]
     fn reqwest_rustls_transport_constructs_cleanly() {
-        assert!(ReqwestTransport::new().is_ok());
+        let transport = ReqwestTransport::new().unwrap();
+        assert_eq!(
+            transport.max_response_bytes(),
+            DEFAULT_MAX_RESPONSE_BODY_BYTES
+        );
+        let bounded = transport.with_max_response_bytes(4096);
+        assert_eq!(bounded.max_response_bytes(), 4096);
+
+        let resp = HttpResponse::new(200, [("Content-Type", "application/json")], b"[]".to_vec());
+        assert_eq!(resp.into_body(), b"[]");
     }
 
     #[test]

@@ -20,8 +20,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   python:
@@ -38,9 +40,15 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - uses: Swatinem/rust-cache@v2
-      - run: uv sync --extra dev
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run mypy
-      - run: uv run pytest -q
-      - run: uv run python examples/adapter_pattern.py
+      - run: uv sync --extra dev --no-install-project
+      - run: uv run --no-sync maturin build --release --out /tmp/wheels-prod
+      - run: |
+          uv venv /tmp/venv-prod
+          uv pip install --python /tmp/venv-prod/bin/python /tmp/wheels-prod/*.whl
+          /tmp/venv-prod/bin/python -c "import pyxoms; assert not pyxoms.order_routing_enabled(); assert not hasattr(pyxoms._pyxoms, '_testing')"
+      - run: uv run --no-sync maturin develop --features testing
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync mypy
+      - run: uv run --no-sync pytest -q
+      - run: uv run --no-sync python examples/adapter_pattern.py

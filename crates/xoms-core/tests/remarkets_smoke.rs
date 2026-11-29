@@ -211,9 +211,11 @@ async fn remarkets_rest_and_ws_smoke() -> Result<(), Box<dyn std::error::Error>>
     ws.subscribe_products(selected).await?;
     ws.connect().await?;
 
+    let mut conflator = xoms_core::conflation::Conflator::new();
     let _ = tokio::time::timeout(SMOKE_STREAM_WINDOW, async {
         while let Some(notif) = ws.next_event().await? {
-            if matches!(notif, WsNotification::MarketData(_)) {
+            if let WsNotification::MarketData(msg) = notif {
+                conflator.ingest(&msg);
                 break;
             }
         }
@@ -222,7 +224,7 @@ async fn remarkets_rest_and_ws_smoke() -> Result<(), Box<dyn std::error::Error>>
     .await;
 
     ws.shutdown().await;
-    let stats = ws.stats().clone();
+    let stats = *ws.stats();
     assert!(
         stats.connections_established >= 1,
         "expected at least one successful WebSocket handshake"
@@ -232,7 +234,7 @@ async fn remarkets_rest_and_ws_smoke() -> Result<(), Box<dyn std::error::Error>>
         stats.connections_established,
         stats.md_frames_processed,
         stats.products_pruned,
-        ws.conflator().len(),
+        conflator.len(),
     );
 
     Ok(())

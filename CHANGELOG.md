@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-11-29
+
+### Fixed
+- **WebSocket cancel-safety (`WsClient`)**: Dropping and re-polling `connect`, `next_event`, `next_event_with_control`, or `subscribe_products` while in `Authenticating`, `Connecting`, or mid-send now recovers cleanly instead of poisoning the engine in an unexpected intermediate state.
+- **WebSocket flapping backoff reset (`WsEngine`)**: Removed per-`Md` `reconnect_attempt = 0` reset in `WsEngine::handle_frame_received` so `healthy_session_threshold` in `on_session_ended` is the single authority for resetting reconnect attempts and enforcing `max_reconnect_attempts`.
+- **`pyxoms` async panic propagation**: Wrapped spawned Tokio futures, Python conversion callbacks, and the `MarketDataStream` actor loop in zero-`unsafe` `CatchUnwindFuture` / `catch_unwind` guards so Rust panics surface as Python `RuntimeError` instead of hanging `await`.
+- **Double conflation removal**: Removed the unused internal `Conflator` from `WsEngine` / `WsClient` so `MarketDataStream` (and Rust callers driving `Conflator` explicitly) conflate each `Md` message only once.
+- **Environment guard & TLS error classification**: Matched `"remarkets"` by DNS host label (`host.split('.')`) instead of arbitrary substring, tightened `is_tls_error_chain` against generic `"http handshake"` errors, and enforced `MarketId`/`ProductId` validation inside custom `serde::Deserialize`.
+- **Production test-double isolation**: Gated `FakeClock`, `FakeSleeper`, `FakeWsTransport`, and `pyxoms._pyxoms._testing` behind the opt-in Cargo `testing` feature so production wheels exclude test harnesses.
+
+### Added & Improved
+- **Hot-path allocations**: Switched `Md`/`InboundFrame`/catalog decoders to borrowed `serde_json::value::RawValue` and `Cow<'_, str>`, removed `Vec` allocation from `ParsedSymbol::parse`, avoided redundant `ProductId` clones in `Conflator::ingest`, and stopped cloning `WsState`/`BTreeSet` per `Md` frame inside `MarketDataStream`.
+- **Resilient catalog & bounded REST transport**: Skipped individual malformed catalog rows while tracking `InstrumentCatalog.skipped_count`, added `DEFAULT_MAX_RESPONSE_BODY_BYTES` (`32 MiB`) streaming limit + `HttpResponse::into_body()`, added `WsTransportError::IdleTimeout`, `RestError::ClientBuild`, and `MarketDataStream.dropped_events`.
+- **Structured Python exceptions & stream start timeout**: Exposed `status`, `retry_after_secs`, `path`, and `attempts` attributes on `AuthError`/`RestError`/`WsError`, plus optional `timeout_ms` on `MarketDataStream.start(timeout_ms=None)`.
+- **PyPI release readiness**: Declared `rust-version = "1.85"` MSRV, enriched `pyproject.toml` metadata, and added `.github/workflows/release.yml` for multi-platform ABI3 wheels + `sdist` via OIDC Trusted Publishing.
+
 ## [0.1.1] - 2026-11-29
 
 ### Added

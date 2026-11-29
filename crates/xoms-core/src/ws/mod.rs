@@ -15,7 +15,9 @@ pub use config::{
 pub use state::{
     WsCommand, WsEngine, WsEvent, WsFailureReason, WsNotification, WsState, WsStats, WsStepOutput,
 };
+#[cfg(any(test, feature = "testing"))]
+pub use transport::{FakeConnectAttempt, FakeWsConnectionScript, FakeWsStep, FakeWsTransport};
 pub use transport::{
-    FakeConnectAttempt, FakeWsConnectionScript, FakeWsStep, FakeWsTransport, TungsteniteTransport,
-    WsConnection, WsFuture, WsMessage, WsTransport, WsTransportError, DEFAULT_WS_CONNECT_TIMEOUT,
+    TungsteniteTransport, WsConnection, WsFuture, WsMessage, WsTransport, WsTransportError,
+    DEFAULT_WS_CONNECT_TIMEOUT,
 };

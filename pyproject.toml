@@ -1,10 +1,12 @@
 [project]
 name = "pyxoms"
-version = "0.1.1"
+version = "0.1.2"
 description = "Unofficial Rust-powered Python market data client compatible with Primary API / xOMS."
 readme = "README.md"
+authors = [{ name = "Enzo Drovandi" }]
 requires-python = ">=3.12"
 license = { text = "MIT OR Apache-2.0" }
+keywords = ["primary", "xoms", "rofex", "byma", "market-data", "websocket", "rust"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -12,13 +14,16 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Rust",
     "Typing :: Typed",
 ]
 
 [project.urls]
+Homepage = "https://github.com/enzodrovandi/xoms-rs"
 Repository = "https://github.com/enzodrovandi/xoms-rs"
+Issues = "https://github.com/enzodrovandi/xoms-rs/issues"
 Changelog = "https://github.com/enzodrovandi/xoms-rs/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]

@@ -2,10 +2,15 @@
 name = "xoms-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Unofficial, high-reliability Rust market data client core for Primary API / xOMS endpoints."
 publish = false
+
+[features]
+default = []
+testing = []
 
 [dependencies]
 futures-util = { workspace = true }
@@ -24,6 +29,7 @@ url = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
+xoms-core = { path = ".", features = ["testing"] }
 
 [[bench]]
 name = "market_data_bench"

@@ -50,12 +50,14 @@ Each milestone requires its corresponding QA layer before merging into `main`:
    - **Rationale vs. TLA+ in CI**: Deterministic simulation over a Sans-I/O Rust core explores thousands of failure interleavings with reproducible seeds directly on production code without the *spec drift* cost of maintaining a separate TLA+ / TLC CI pipeline. A short TLA+ design sketch in `docs/` remains optional prior to Stage 3 if needed to explore protocol invariants on paper, and `loom`/`shuttle` may be added selectively if complex shared-state concurrency is introduced.
 
 4. **Stage 4 — `pyxoms` ABI3 Async/Conflated API & Benchmarks (Done)**
-   - **Python FFI tests (`pytest` across Python 3.12 & 3.14)**: Verify GIL release during blocking/async work (`SyntheticGate` and `Conflator.ingest_json_batch`), conflator backpressure, `asyncio.Task.cancel()` safety, immutable (`frozen`) `Decimal`/`UTC` value objects, anti-batch-poisoning propagation, and strict `.pyi` stub parity (`mypy --strict`) in `tests/test_smoke.py`, `tests/test_types_and_config.py`, and `tests/test_async_client_and_stream.py`.
+   - **Python FFI tests (`pytest` across Python 3.12 & 3.14)**: Verify GIL release during blocking/async work (`SyntheticGate` and `Conflator.ingest_json_batch`), conflator backpressure, `asyncio.Task.cancel()` safety, Tokio-to-Python panic propagation (`RuntimeError`), structured exception metadata, `start(timeout_ms=...)`, immutable (`frozen`) `Decimal`/`UTC` value objects, anti-batch-poisoning propagation, and strict `.pyi` stub parity (`mypy --strict`) in `tests/test_smoke.py`, `tests/test_types_and_config.py`, and `tests/test_async_client_and_stream.py`.
+   - **Test-double feature gating**: Synthetic test doubles (`FakeClock`, `FakeSleeper`, `FakeWsTransport`, and `pyxoms._pyxoms._testing`) live behind the opt-in Cargo `testing` feature so production PyPI wheels never ship test harnesses.
+   - **Regression coverage for lifecycle & cancel-safety**: Explicit unit tests guard `WsClient` future cancellation mid-authentication and mid-handshake as well as flapping sessions under `healthy_session_threshold`.
    - **Benchmarks**: `criterion` micro-benchmarks in `crates/xoms-core/benches/market_data_bench.rs` (parsing, `smd` building, catalog decoding, and conflation hot paths) plus Python p99 latency/throughput measurements in `benchmarks/bench_pyxoms.py`.
 
-### 4. Pre-`v0.1.0` & Opt-In Out-of-CI Gates
+### 4. Planned & Opt-In Out-of-CI Gates
 
-- **Coverage-guided fuzzing (`cargo-fuzz` / `libFuzzer`, nightly)**: Bounded local or nightly fuzzing campaigns targeting untrusted network parsers (`parse_inbound_frame`, `ParsedSymbol::parse`, REST catalog decoders) to verify zero panics, hangs, or unbounded allocations under malformed payloads.
+- **Planned coverage-guided fuzzing (`cargo-fuzz` / `libFuzzer`, nightly, opt-in)**: Future nightly fuzzing targets over untrusted network parsers (`parse_inbound_frame`, `ParsedSymbol::parse`, REST catalog decoders) to complement `proptest` UTF-8 invariance checks (no `fuzz/` targets are currently shipped in `0.1.x`).
 - **Manual opt-in reMarkets smoke test (`#[ignore]`)**: Provided via `crates/xoms-core/tests/remarkets_smoke.rs` (`#[ignore]`, enforcing `XOMS_ENV=REMARKET`) and `examples/remarkets_smoke.py`, run manually by maintainers with local `.env` credentials—never run in CI and never logging/committing real quotes or tokens—to catch upstream Primary/xOMS wire-protocol changes early.
 
 ## Consequences

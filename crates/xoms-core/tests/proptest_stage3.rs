@@ -594,9 +594,13 @@ proptest! {
                 .unwrap();
             client.connect().await.unwrap();
 
+            let mut conflator = Conflator::new();
             let mut disconnects_seen = 0usize;
             loop {
                 match client.next_event().await {
+                    Ok(Some(WsNotification::MarketData(msg))) => {
+                        conflator.ingest(&msg);
+                    }
                     Ok(Some(WsNotification::Disconnected { .. })) => {
                         disconnects_seen += 1;
                         if disconnects_seen >= expected_conns {
@@ -624,7 +628,7 @@ proptest! {
             }
 
             for (sym, px) in expected_prices {
-                let quote = client.conflator().get_by_symbol(sym).unwrap();
+                let quote = conflator.get_by_symbol(sym).unwrap();
                 prop_assert_eq!(quote.last.as_ref().unwrap().price, px);
             }
             if expected_pruned {

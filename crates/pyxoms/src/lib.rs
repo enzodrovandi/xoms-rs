@@ -6,6 +6,7 @@ mod convert;
 mod errors;
 mod runtime;
 mod stream;
+#[cfg(feature = "testing")]
 mod testing;
 mod types;
 
@@ -59,6 +60,7 @@ fn _pyxoms(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<MarketDataClient>()?;
     m.add_class::<MarketDataStream>()?;
 
+    #[cfg(feature = "testing")]
     testing::register(py, m)?;
     Ok(())
 }

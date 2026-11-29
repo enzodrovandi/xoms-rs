@@ -1,7 +1,10 @@
 //! Shared Tokio multi-threaded runtime and cancel-safe `asyncio` coroutine bridge.
 
 use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
+use std::task::{Context, Poll};
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -103,10 +106,29 @@ impl LazyStarter {
     }
 }
 
+/// Future wrapper catching Rust panics without `unsafe` so Tokio tasks never hang `asyncio`.
+pub(crate) struct CatchUnwindFuture<F>(pub(crate) AssertUnwindSafe<F>);
+
+impl<F> Future for CatchUnwindFuture<F>
+where
+    F: Future + Unpin,
+{
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut *self.0).poll(cx))) {
+            Ok(Poll::Ready(val)) => Poll::Ready(Ok(val)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
+}
+
 /// Spawns `fut` lazily on the shared Tokio runtime when the returned Python coroutine is awaited.
 ///
 /// Works seamlessly with `asyncio.run(...)`, `asyncio.create_task(...)`, `asyncio.wait_for(...)`,
-/// and `Task.cancel()`, releasing the Python GIL for the entire async execution.
+/// and `Task.cancel()`, releasing the Python GIL for the entire async execution. Panics inside
+/// `fut` or `convert` are caught and translated into Python `RuntimeError` instead of hanging.
 pub fn spawn_lazy_coro<T, F, Conv>(py: Python<'_>, fut: F, convert: Conv) -> PyResult<Py<PyAny>>
 where
     T: Send + 'static,
@@ -116,14 +138,28 @@ where
     let rt = tokio_runtime()?;
     let starter_fn: StarterFn = Box::new(move |event_loop, py_future, resolver| {
         let handle = rt.spawn(async move {
-            let outcome = fut.await;
+            let outcome = CatchUnwindFuture(AssertUnwindSafe(Box::pin(fut))).await;
             Python::attach(|py| {
                 let (is_ok, payload): (bool, Py<PyAny>) = match outcome {
-                    Ok(value) => match convert(py, value) {
-                        Ok(obj) => (true, obj),
-                        Err(err) => (false, err.into_value(py).into_any()),
+                    Ok(Ok(value)) => match catch_unwind(AssertUnwindSafe(|| convert(py, value))) {
+                        Ok(Ok(obj)) => (true, obj),
+                        Ok(Err(err)) => (false, err.into_value(py).into_any()),
+                        Err(_) => (
+                            false,
+                            PyRuntimeError::new_err(
+                                "internal Rust panic during Python conversion in pyxoms",
+                            )
+                            .into_value(py)
+                            .into_any(),
+                        ),
                     },
-                    Err(err) => (false, err.into_value(py).into_any()),
+                    Ok(Err(err)) => (false, err.into_value(py).into_any()),
+                    Err(_) => (
+                        false,
+                        PyRuntimeError::new_err("internal Rust panic in pyxoms async task")
+                            .into_value(py)
+                            .into_any(),
+                    ),
                 };
                 let _ = event_loop.bind(py).call_method1(
                     "call_soon_threadsafe",

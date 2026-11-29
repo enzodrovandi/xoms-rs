@@ -1,4 +1,10 @@
 //! Exact `Decimal` parsing from `serde_json::value::RawValue` without `f64`.
+//!
+//! All numeric wire payloads are decoded directly from JSON source slices into
+//! [`rust_decimal::Decimal`] without intermediate `f64` conversion. Values with
+//! more than 28 fractional digits fall back to base-10 rounding via `Decimal::from_str`
+//! (`Underflow` / `ScaleExceedsMaximumPrecision`) while integer-part overflows still
+//! fail with `ProtocolError::InvalidDecimal`.
 
 use std::str::FromStr;
 
@@ -51,6 +57,11 @@ pub(crate) fn is_raw_null(raw: &RawValue) -> bool {
     raw.get().trim() == "null"
 }
 
+/// Parses a trimmed decimal string in pure base-10 without `f64`.
+///
+/// Attempts exact parsing first (`Decimal::from_str_exact`) and falls back to base-10
+/// rounding (`Decimal::from_str`) only when fractional precision exceeds 28 digits
+/// (`Underflow` / `ScaleExceedsMaximumPrecision`). Integer-part overflows always fail.
 pub(crate) fn parse_decimal_str(
     field: &'static str,
     input: &str,

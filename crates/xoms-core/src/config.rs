@@ -338,7 +338,9 @@ fn validate_endpoint(
         .filter(|h| !h.is_empty())
         .ok_or(ConfigError::MissingHost { field })?;
 
-    let is_remarkets_host = host.to_ascii_lowercase().contains("remarkets");
+    let is_remarkets_host = host
+        .split('.')
+        .any(|label| label.eq_ignore_ascii_case("remarkets"));
     if env.is_remarket() && !is_remarkets_host {
         return Err(ConfigError::EnvironmentUrlMismatch {
             env: env.clone(),
@@ -642,5 +644,28 @@ mod tests {
             );
             assert!(ok.is_ok());
         }
+
+        let not_remarket_err = XomsConfig::new(
+            Environment::Remarket,
+            "https://notremarkets.broker.example.test",
+            "wss://api.remarkets.example.test/",
+            synthetic_creds(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            not_remarket_err,
+            ConfigError::EnvironmentUrlMismatch {
+                field: "api_url",
+                ..
+            }
+        ));
+
+        let not_remarket_live = XomsConfig::new(
+            Environment::Live,
+            "https://notremarkets.broker.example.test",
+            "wss://notremarkets.broker.example.test/",
+            synthetic_creds(),
+        );
+        assert!(not_remarket_live.is_ok());
     }
 }

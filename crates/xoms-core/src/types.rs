@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use jiff::Timestamp;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::caucion::{CaucionCurrency, CaucionSymbol, CaucionTerm};
 use crate::error::ProtocolError;
@@ -40,8 +40,18 @@ pub const INDEX_MD_ENTRIES: &[MdEntry] = &[
 ];
 
 /// Validated market identifier wrapper (defaults to `"ROFX"`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct MarketId(String);
+
+impl<'de> Deserialize<'de> for MarketId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl MarketId {
     /// Returns the default `"ROFX"` market identifier.
@@ -194,40 +204,49 @@ impl ParsedSymbol {
             return Err(ProtocolError::InvalidSymbol(raw.to_owned()));
         }
 
-        let parts: Vec<&str> = trimmed.split(" - ").map(str::trim).collect();
-        if parts
-            .first()
-            .is_some_and(|p| p.eq_ignore_ascii_case("MERV"))
-        {
-            if parts.len() != 4 || !parts[1].eq_ignore_ascii_case("XMEV") || parts[2].is_empty() {
+        let mut parts = trimmed.split(" - ").map(str::trim);
+        if parts.next().is_some_and(|p| p.eq_ignore_ascii_case("MERV")) {
+            let Some(market_seg) = parts.next() else {
+                return Err(ProtocolError::InvalidSymbol(raw.to_owned()));
+            };
+            let Some(ticker_seg) = parts.next() else {
+                return Err(ProtocolError::InvalidSymbol(raw.to_owned()));
+            };
+            let Some(tail_seg) = parts.next() else {
+                return Err(ProtocolError::InvalidSymbol(raw.to_owned()));
+            };
+            if parts.next().is_some()
+                || !market_seg.eq_ignore_ascii_case("XMEV")
+                || ticker_seg.is_empty()
+            {
                 return Err(ProtocolError::InvalidSymbol(raw.to_owned()));
             }
-            if let Ok(settlement) = parts[3].parse::<Settlement>() {
+            if let Ok(settlement) = tail_seg.parse::<Settlement>() {
                 return Ok(Self {
                     raw: trimmed.to_owned(),
                     kind: InstrumentKind::Byma {
-                        ticker: parts[2].to_owned(),
+                        ticker: ticker_seg.to_owned(),
                         settlement,
                     },
                 });
             }
             if let (Ok(currency), Ok(term)) = (
-                parts[2].parse::<CaucionCurrency>(),
-                parts[3].parse::<CaucionTerm>(),
+                ticker_seg.parse::<CaucionCurrency>(),
+                tail_seg.parse::<CaucionTerm>(),
             ) {
                 return Ok(Self {
                     raw: trimmed.to_owned(),
                     kind: InstrumentKind::BymaCaucion(CaucionSymbol::new(currency, term)),
                 });
             }
-            if parts[2].parse::<CaucionCurrency>().is_err()
-                && is_supported_byma_other_suffix(parts[3])
+            if ticker_seg.parse::<CaucionCurrency>().is_err()
+                && is_supported_byma_other_suffix(tail_seg)
             {
                 return Ok(Self {
                     raw: trimmed.to_owned(),
                     kind: InstrumentKind::BymaOther {
-                        ticker: parts[2].to_owned(),
-                        suffix: parts[3].to_owned(),
+                        ticker: ticker_seg.to_owned(),
+                        suffix: tail_seg.to_owned(),
                     },
                 });
             }
@@ -378,13 +397,30 @@ impl<T> BymaSettlementQuotes<T> {
 /// Product identifier sent on Primary / xOMS wire frames.
 ///
 /// Field declaration order is protocol-significant: `symbol` MUST serialize before `marketId`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct ProductId {
     /// Instrument symbol (serialized first).
     pub symbol: String,
     /// Market identifier (serialized second, `"ROFX"` for ROFX and BYMA instruments).
     #[serde(rename = "marketId")]
     pub market_id: String,
+}
+
+impl<'de> Deserialize<'de> for ProductId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawProductId {
+            symbol: String,
+            market_id: String,
+        }
+
+        let raw = RawProductId::deserialize(deserializer)?;
+        Self::new(raw.symbol, raw.market_id).map_err(serde::de::Error::custom)
+    }
 }
 
 impl ProductId {
@@ -615,5 +651,21 @@ mod tests {
             ParsedSymbol::parse("   "),
             Err(ProtocolError::InvalidSymbol(_))
         ));
+    }
+
+    #[test]
+    fn market_id_and_product_id_deserialize_enforce_validation() {
+        let valid_mkt: MarketId = serde_json::from_str(r#"" ROFX ""#).unwrap();
+        assert_eq!(valid_mkt.as_str(), "ROFX");
+        assert!(serde_json::from_str::<MarketId>(r#""""#).is_err());
+        assert!(serde_json::from_str::<MarketId>(r#""   ""#).is_err());
+
+        let valid_prod: ProductId =
+            serde_json::from_str(r#"{"symbol":" SYNA ","marketId":" ROFX "}"#).unwrap();
+        assert_eq!(valid_prod, ProductId::rofx("SYNA").unwrap());
+        assert!(serde_json::from_str::<ProductId>(r#"{"symbol":"","marketId":"ROFX"}"#).is_err());
+        assert!(
+            serde_json::from_str::<ProductId>(r#"{"symbol":"SYNA","marketId":"   "}"#).is_err()
+        );
     }
 }

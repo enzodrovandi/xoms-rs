@@ -2,10 +2,13 @@
 
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(any(test, feature = "testing"))]
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use jiff::{SignedDuration, Timestamp};
+#[cfg(any(test, feature = "testing"))]
+use jiff::SignedDuration;
+use jiff::Timestamp;
 
 /// Source of UTC wall-clock and monotonic elapsed time.
 pub trait Clock: Send + Sync {
@@ -48,6 +51,7 @@ impl Clock for SystemClock {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy)]
 struct FakeClockState {
     utc: Timestamp,
@@ -55,11 +59,13 @@ struct FakeClockState {
 }
 
 /// Thread-safe deterministic clock for offline unit tests.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug)]
 pub struct FakeClock {
     state: Mutex<FakeClockState>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl FakeClock {
     /// Creates a new [`FakeClock`] initialized to `initial_utc` and monotonic `Duration::ZERO`.
     #[must_use]
@@ -100,6 +106,7 @@ impl FakeClock {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl Clock for FakeClock {
     fn now_utc(&self) -> Timestamp {
         self.state
@@ -136,12 +143,14 @@ impl Sleeper for TokioSleeper {
 }
 
 /// Deterministic [`Sleeper`] for offline tests that advances a [`FakeClock`] when polled.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug)]
 pub struct FakeSleeper {
     clock: Arc<FakeClock>,
     recorded: Arc<Mutex<Vec<Duration>>>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl FakeSleeper {
     /// Creates a [`FakeSleeper`] wired to `clock`.
     #[must_use]
@@ -162,6 +171,7 @@ impl FakeSleeper {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 struct FakeSleepFuture {
     clock: Arc<FakeClock>,
     recorded: Arc<Mutex<Vec<Duration>>>,
@@ -169,6 +179,7 @@ struct FakeSleepFuture {
     completed: bool,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl Future for FakeSleepFuture {
     type Output = ();
 
@@ -188,6 +199,7 @@ impl Future for FakeSleepFuture {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl Sleeper for FakeSleeper {
     fn sleep<'a>(&'a self, duration: Duration) -> SleepFuture<'a> {
         Box::pin(FakeSleepFuture {
@@ -202,6 +214,7 @@ impl Sleeper for FakeSleeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn fake_clock_advances_utc_and_monotonic_deterministically() {

@@ -34,21 +34,28 @@ if ! (
     cd "$work/src" &&
         cargo fmt --all -- --check &&
         cargo clippy --workspace --all-targets -- -D warnings &&
+        cargo clippy --workspace --all-features --all-targets -- -D warnings &&
         cargo test --workspace &&
         RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps &&
+        RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps &&
         cargo deny check
 ); then
     echo "ci-local: Rust checks FAILED (${sha:0:7})"
     exit 1
 fi
 
-echo "ci-local: ${sha:0:7} · building abi3-py312 wheel"
+echo "ci-local: ${sha:0:7} · building production & testing abi3-py312 wheels"
 if ! (
     cd "$work/src" &&
         UV_PROJECT_ENVIRONMENT="$work/build-venv" UV_PYTHON=3.14 \
-            uv sync --quiet --extra dev &&
+            uv sync --quiet --extra dev --no-install-project &&
         UV_PROJECT_ENVIRONMENT="$work/build-venv" UV_PYTHON=3.14 \
-            uv run --no-sync maturin build --release --out "$work/wheels"
+            uv run --no-sync maturin build --release --out "$work/wheels-prod" &&
+        uv venv --quiet --python 3.14 "$work/venv-prod" &&
+        uv pip install --quiet --python "$work/venv-prod/bin/python" "$work/wheels-prod/"*.whl &&
+        "$work/venv-prod/bin/python" -c "import pyxoms; assert pyxoms.order_routing_enabled() is False; assert not hasattr(pyxoms._pyxoms, '_testing')" &&
+        UV_PROJECT_ENVIRONMENT="$work/build-venv" UV_PYTHON=3.14 \
+            uv run --no-sync maturin build --release --features testing --out "$work/wheels"
 ) >"$work/log-wheel.txt" 2>&1; then
     echo "ci-local: wheel build FAILED — last lines:"
     tail -n 30 "$work/log-wheel.txt" | sed 's/^/    /'

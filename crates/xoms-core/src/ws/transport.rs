@@ -1,11 +1,16 @@
 //! Async WebSocket transport abstraction, `tokio-tungstenite` (`rustls`) backend, and synthetic fakes.
 
+#[cfg(any(test, feature = "testing"))]
 use std::collections::VecDeque;
+#[cfg(any(test, feature = "testing"))]
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(test, feature = "testing"))]
 use std::sync::{Arc, Mutex as StdMutex};
+#[cfg(any(test, feature = "testing"))]
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -78,6 +83,10 @@ pub enum WsTransportError {
     /// Error reading a frame from the WebSocket stream.
     #[error("WebSocket receive failed")]
     Receive,
+
+    /// Session idle timeout elapsed with no inbound traffic.
+    #[error("WebSocket session idle timeout")]
+    IdleTimeout,
 
     /// Connection closed by peer or transport.
     #[error("WebSocket connection closed")]
@@ -261,6 +270,7 @@ fn classify_tungstenite_receive_error(err: &TungsteniteError) -> WsTransportErro
 }
 
 /// Scripted step emitted by a synthetic [`FakeWsConnectionScript`].
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FakeWsStep {
     /// Immediately deliver a message result (`Ok(None)` simulates clean EOF).
@@ -270,12 +280,14 @@ pub enum FakeWsStep {
 }
 
 /// Pre-scripted inbound message sequence for one synthetic [`FakeWsTransport`] connection.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Default)]
 pub struct FakeWsConnectionScript {
     steps: VecDeque<FakeWsStep>,
     fail_on_send: Option<WsTransportError>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl FakeWsConnectionScript {
     /// Creates a script from explicit [`FakeWsStep`] items.
     #[must_use]
@@ -311,12 +323,14 @@ impl FakeWsConnectionScript {
 }
 
 /// Recorded connection attempt captured by [`FakeWsTransport`] with redacted `Debug`.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone)]
 pub struct FakeConnectAttempt {
     url: Url,
     token: AuthToken,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl FakeConnectAttempt {
     /// Returns the dialed WebSocket URL.
     #[must_use]
@@ -331,6 +345,7 @@ impl FakeConnectAttempt {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl fmt::Debug for FakeConnectAttempt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FakeConnectAttempt")
@@ -340,6 +355,7 @@ impl fmt::Debug for FakeConnectAttempt {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone)]
 struct FakeConnectionRecord {
     sent: Arc<StdMutex<Vec<WsMessage>>>,
@@ -347,6 +363,7 @@ struct FakeConnectionRecord {
 }
 
 /// Deterministic in-memory [`WsTransport`] for offline tests and stateful simulation.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Default)]
 pub struct FakeWsTransport {
     outcomes: StdMutex<VecDeque<Result<FakeWsConnectionScript, WsTransportError>>>,
@@ -354,6 +371,7 @@ pub struct FakeWsTransport {
     connections: StdMutex<Vec<FakeConnectionRecord>>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl FakeWsTransport {
     /// Creates an empty [`FakeWsTransport`].
     #[must_use]
@@ -433,6 +451,7 @@ impl FakeWsTransport {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl WsTransport for FakeWsTransport {
     fn connect<'a>(&'a self, url: Url, token: AuthToken) -> WsFuture<'a, Box<dyn WsConnection>> {
         self.attempts
@@ -468,6 +487,7 @@ impl WsTransport for FakeWsTransport {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 struct FakeWsConnection {
     steps: VecDeque<FakeWsStep>,
     fail_on_send: Option<WsTransportError>,
@@ -475,8 +495,10 @@ struct FakeWsConnection {
     closed: Arc<AtomicBool>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 struct PendingOnceFuture(bool);
 
+#[cfg(any(test, feature = "testing"))]
 impl Future for PendingOnceFuture {
     type Output = ();
 
@@ -491,6 +513,7 @@ impl Future for PendingOnceFuture {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl WsConnection for FakeWsConnection {
     fn send<'a>(&'a mut self, message: WsMessage) -> WsFuture<'a, ()> {
         if let Some(err) = self.fail_on_send.clone() {

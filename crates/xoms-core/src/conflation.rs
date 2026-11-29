@@ -1,6 +1,5 @@
 //! Stateful field-merging market data conflator preserving books and session metrics across deltas.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
@@ -101,10 +100,10 @@ impl ConflatedQuote {
             self.parsed_symbol = delta.parsed_symbol.clone();
         }
         if delta.has_bids {
-            self.bids = delta.bids.clone();
+            self.bids.clone_from(&delta.bids);
         }
         if delta.has_offers {
-            self.offers = delta.offers.clone();
+            self.offers.clone_from(&delta.offers);
         }
         if let Some(last) = &delta.last {
             self.last = Some(last.clone());
@@ -179,16 +178,22 @@ impl Conflator {
         self.sequence = self.sequence.saturating_add(1);
         self.total_ingested = self.total_ingested.saturating_add(1);
         let seq = self.sequence;
-        let key = msg.instrument.clone();
-        self.dirty.insert(key.clone());
-
-        match self.quotes.entry(key) {
-            Entry::Occupied(mut occupied) => {
-                occupied.get_mut().apply_delta(msg, seq);
-                occupied.into_mut()
-            }
-            Entry::Vacant(vacant) => vacant.insert(ConflatedQuote::from_message(msg, seq)),
+        if !self.dirty.contains(&msg.instrument) {
+            self.dirty.insert(msg.instrument.clone());
         }
+
+        if let Some(existing) = self.quotes.get_mut(&msg.instrument) {
+            existing.apply_delta(msg, seq);
+        } else {
+            self.quotes.insert(
+                msg.instrument.clone(),
+                ConflatedQuote::from_message(msg, seq),
+            );
+        }
+
+        self.quotes
+            .get(&msg.instrument)
+            .expect("instrument must exist after ingest")
     }
 
     /// Returns the latest conflated state for `product`, if any.

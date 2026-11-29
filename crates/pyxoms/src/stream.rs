@@ -1,6 +1,7 @@
 //! Background Tokio actor and cancel-safe `asyncio` conflated [`MarketDataStream`].
 
 use std::collections::{BTreeSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -9,20 +10,23 @@ use pyo3::prelude::*;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+#[cfg(feature = "testing")]
 use xoms_core::clock::{Clock, Sleeper};
 use xoms_core::config::XomsConfig as CoreXomsConfig;
 use xoms_core::conflation::{ConflatedQuote as CoreConflatedQuote, Conflator as CoreConflator};
 use xoms_core::error::WsError as CoreWsError;
 use xoms_core::rest::AuthManager;
 use xoms_core::types::ProductId as CoreProductId;
+#[cfg(feature = "testing")]
+use xoms_core::ws::WsTransport;
 use xoms_core::ws::{
     WsClient, WsConfig as CoreWsConfig, WsControl, WsNotification, WsState, WsStats as CoreWsStats,
-    WsTransport,
+    WsTransportError,
 };
 
 use crate::convert::parse_symbol_products;
 use crate::errors::ws_err;
-use crate::runtime::{spawn_lazy_coro, tokio_runtime};
+use crate::runtime::{spawn_lazy_coro, tokio_runtime, CatchUnwindFuture};
 use crate::types::{
     conflator_byma_settlements, conflator_caucion_curve, BymaSettlementQuotes, CaucionCurve,
     ConflatedQuote, ProductId, StreamEvent, WsStats,
@@ -46,6 +50,7 @@ pub(crate) enum StreamFactory {
         ws_config: CoreWsConfig,
         auth: Arc<AuthManager>,
     },
+    #[cfg(feature = "testing")]
     Custom {
         config: CoreXomsConfig,
         ws_config: CoreWsConfig,
@@ -64,6 +69,7 @@ impl StreamFactory {
                 ws_config,
                 auth,
             } => WsClient::new(config, ws_config, auth),
+            #[cfg(feature = "testing")]
             Self::Custom {
                 config,
                 ws_config,
@@ -82,6 +88,7 @@ struct SharedStreamState {
     stats: CoreWsStats,
     pruned_products: BTreeSet<CoreProductId>,
     events: VecDeque<StreamEvent>,
+    dropped_events: u64,
     fatal_error: Option<CoreWsError>,
     closed: bool,
 }
@@ -94,6 +101,7 @@ impl Default for SharedStreamState {
             stats: CoreWsStats::default(),
             pruned_products: BTreeSet::new(),
             events: VecDeque::new(),
+            dropped_events: 0,
             fatal_error: None,
             closed: false,
         }
@@ -104,13 +112,14 @@ impl SharedStreamState {
     fn push_event(&mut self, event: StreamEvent) {
         if self.events.len() >= MAX_STREAM_EVENTS {
             self.events.pop_front();
+            self.dropped_events = self.dropped_events.saturating_add(1);
         }
         self.events.push_back(event);
     }
 
     fn sync_from_client(&mut self, client: &WsClient) {
         self.state = client.state().clone();
-        self.stats = client.stats().clone();
+        self.stats = *client.stats();
         self.pruned_products = client.pruned_products().clone();
     }
 }
@@ -222,15 +231,17 @@ impl Drop for MarketDataStream {
 
 #[pymethods]
 impl MarketDataStream {
-    fn start(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (timeout_ms=None))]
+    fn start(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<Py<PyAny>> {
         let actor = Arc::clone(&self.actor);
         let shared = Arc::clone(&self.shared);
         let version_tx = Arc::clone(&self.version_tx);
         let ready_tx = Arc::clone(&self.ready_tx);
+        let timeout = timeout_ms.map(Duration::from_millis);
         spawn_lazy_coro(
             py,
             async move {
-                start_actor(&actor, &shared, &version_tx, &ready_tx)
+                start_actor(&actor, &shared, &version_tx, &ready_tx, timeout)
                     .await
                     .map_err(ws_err)
             },
@@ -351,6 +362,14 @@ impl MarketDataStream {
     }
 
     #[getter]
+    fn dropped_events(&self) -> u64 {
+        self.shared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dropped_events
+    }
+
+    #[getter]
     fn is_closed(&self) -> bool {
         self.shared
             .read()
@@ -386,7 +405,7 @@ impl MarketDataStream {
         spawn_lazy_coro(
             py,
             async move {
-                start_actor(&actor, &shared, &version_tx, &ready_tx)
+                start_actor(&actor, &shared, &version_tx, &ready_tx, None)
                     .await
                     .map_err(ws_err)?;
                 Ok(slf)
@@ -460,6 +479,7 @@ async fn start_actor(
     shared: &Arc<RwLock<SharedStreamState>>,
     version_tx: &Arc<watch::Sender<u64>>,
     ready_tx: &Arc<watch::Sender<ReadyState>>,
+    timeout: Option<Duration>,
 ) -> Result<(), CoreWsError> {
     let ready_rx = {
         let mut guard = actor
@@ -496,7 +516,17 @@ async fn start_actor(
             }
         }
     };
-    await_ready(ready_rx).await
+    match timeout {
+        Some(limit) => {
+            if let Ok(res) = tokio::time::timeout(limit, await_ready(ready_rx)).await {
+                res
+            } else {
+                close_actor(actor, shared, version_tx, ready_tx).await;
+                Err(CoreWsError::Transport(WsTransportError::Timeout))
+            }
+        }
+        None => await_ready(ready_rx).await,
+    }
 }
 
 async fn close_actor(
@@ -537,6 +567,36 @@ async fn close_actor(
 }
 
 async fn run_stream_actor(
+    client: WsClient,
+    initial_products: Vec<CoreProductId>,
+    control_rx: mpsc::Receiver<WsControl>,
+    shared: Arc<RwLock<SharedStreamState>>,
+    version_tx: Arc<watch::Sender<u64>>,
+    ready_tx: Arc<watch::Sender<ReadyState>>,
+) {
+    let shared_err = Arc::clone(&shared);
+    let version_err = Arc::clone(&version_tx);
+    let ready_err = Arc::clone(&ready_tx);
+    let outcome = CatchUnwindFuture(AssertUnwindSafe(Box::pin(run_stream_actor_inner(
+        client,
+        initial_products,
+        control_rx,
+        shared,
+        version_tx,
+        ready_tx,
+    ))))
+    .await;
+    if outcome.is_err() {
+        finish_with_error(
+            &shared_err,
+            &version_err,
+            &ready_err,
+            CoreWsError::Config("internal Rust panic in WebSocket stream actor".to_owned()),
+        );
+    }
+}
+
+async fn run_stream_actor_inner(
     mut client: WsClient,
     initial_products: Vec<CoreProductId>,
     mut control_rx: mpsc::Receiver<WsControl>,
@@ -582,59 +642,65 @@ fn apply_notification(
         let mut guard = shared
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.sync_from_client(client);
 
         match notif {
-            WsNotification::Connected => {
-                guard.push_event(StreamEvent::new("connected", None, None, None));
-                transition_ready(ready_tx, ReadyState::Connected);
-            }
-            WsNotification::Disconnected { reason } => {
-                guard.push_event(StreamEvent::new(
-                    "disconnected",
-                    None,
-                    None,
-                    Some(reason.to_string()),
-                ));
-            }
             WsNotification::MarketData(msg) => {
+                guard.stats = *client.stats();
                 guard.conflator.ingest(&msg);
             }
-            WsNotification::ProductPruned { product, reason } => {
-                guard.push_event(StreamEvent::new(
-                    "product_pruned",
-                    Some(product.symbol),
-                    Some(product.market_id),
-                    Some(reason),
-                ));
-            }
-            WsNotification::ServerError(frame) => {
-                guard.push_event(StreamEvent::new(
-                    "server_error",
-                    None,
-                    None,
-                    Some(frame.description),
-                ));
-            }
-            WsNotification::MalformedFrame(err) => {
-                guard.push_event(StreamEvent::new(
-                    "malformed_frame",
-                    None,
-                    None,
-                    Some(err.to_string()),
-                ));
-            }
-            WsNotification::Closed => {
-                guard.closed = true;
-                guard.push_event(StreamEvent::new("closed", None, None, None));
-                transition_ready(ready_tx, ReadyState::Closed);
-                closed = true;
-            }
-            WsNotification::FatalError(err) => {
-                guard.fatal_error = Some(err.clone());
-                guard.closed = true;
-                transition_ready(ready_tx, ReadyState::Failed(err));
-                closed = true;
+            other => {
+                guard.sync_from_client(client);
+                match other {
+                    WsNotification::Connected => {
+                        guard.push_event(StreamEvent::new("connected", None, None, None));
+                        transition_ready(ready_tx, ReadyState::Connected);
+                    }
+                    WsNotification::Disconnected { reason } => {
+                        guard.push_event(StreamEvent::new(
+                            "disconnected",
+                            None,
+                            None,
+                            Some(reason.to_string()),
+                        ));
+                    }
+                    WsNotification::MarketData(_) => unreachable!("handled above"),
+                    WsNotification::ProductPruned { product, reason } => {
+                        guard.push_event(StreamEvent::new(
+                            "product_pruned",
+                            Some(product.symbol),
+                            Some(product.market_id),
+                            Some(reason),
+                        ));
+                    }
+                    WsNotification::ServerError(frame) => {
+                        guard.push_event(StreamEvent::new(
+                            "server_error",
+                            None,
+                            None,
+                            Some(frame.description),
+                        ));
+                    }
+                    WsNotification::MalformedFrame(err) => {
+                        guard.push_event(StreamEvent::new(
+                            "malformed_frame",
+                            None,
+                            None,
+                            Some(err.to_string()),
+                        ));
+                    }
+                    WsNotification::Closed => {
+                        guard.closed = true;
+                        guard.push_event(StreamEvent::new("closed", None, None, None));
+                        transition_ready(ready_tx, ReadyState::Closed);
+                        closed = true;
+                    }
+                    WsNotification::FatalError(err) => {
+                        guard.fatal_error = Some(err.clone());
+                        guard.closed = true;
+                        transition_ready(ready_tx, ReadyState::Failed(err));
+                        closed = true;
+                    }
+                }
             }
         }
     }

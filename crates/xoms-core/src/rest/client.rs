@@ -4,8 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::clock::{Clock, SystemClock};
-pub use crate::clock::{FakeSleeper, SleepFuture, Sleeper, TokioSleeper};
+use crate::clock::{Clock, Sleeper, SystemClock, TokioSleeper};
 use crate::config::XomsConfig;
 use crate::error::{ProtocolError, RestError};
 use crate::rest::auth::AuthManager;
@@ -131,7 +130,7 @@ impl RestClient {
                 Ok(response) => {
                     let status = response.status();
                     if (200..300).contains(&status) {
-                        return Ok(response.body().to_vec());
+                        return Ok(response.into_body());
                     }
                     if status == 401 {
                         if !auth_retried {
@@ -259,7 +258,7 @@ mod tests {
     use jiff::Timestamp;
 
     use super::*;
-    use crate::clock::FakeClock;
+    use crate::clock::{FakeClock, FakeSleeper};
     use crate::config::{Credentials, Environment};
     use crate::rest::transport::{HttpFuture, HttpResponse};
 

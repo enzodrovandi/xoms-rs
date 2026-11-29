@@ -60,17 +60,18 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check
 
-# 2. Build the local Python extension and run Python checks
-uv sync --extra dev
-uv run ruff check . && uv run ruff format --check .
-uv run mypy
-uv run pytest -q
-uv run python examples/adapter_pattern.py
+# 2. Build the local Python extension (with offline testing feature) and run Python checks
+uv sync --extra dev --no-install-project
+uv run --no-sync maturin develop --features testing
+uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
+uv run --no-sync mypy
+uv run --no-sync pytest -q
+uv run --no-sync python examples/adapter_pattern.py
 
 # 3. Run offline synthetic benchmarks
 cargo bench -p xoms-core --bench market_data_bench -- --warm-up-time 0.2 --measurement-time 0.5
-uv run python benchmarks/bench_pyxoms.py
-uv run python benchmarks/compare_pure_python.py
+uv run --no-sync python benchmarks/bench_pyxoms.py
+uv run --no-sync python benchmarks/compare_pure_python.py
 
 # 4. Mirror CI locally across Rust + Python 3.12 & 3.14 (committed HEAD)
 ./scripts/ci-local.sh
@@ -120,7 +121,7 @@ See [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) for the rationale behind th
 - **Stage 1 (Done)**: Domain & protocol (`config` environment guards, `SecretString`, `Clock`, `BymaSettlementQuotes`, strict `smd` field ordering, dual `Md` parser with `rust_decimal` and `jiff::Timestamp`, and `status: ERROR` missing-product parser).
 - **Stage 2 (Done)**: Async REST client (`auth` `/auth/getToken` with 50m monotonic TTL, `ReqwestTransport` over `rustls`, `InstrumentCatalog`, and `RestClient` with 401 refresh and bounded retries).
 - **Stage 3 (Done)**: Sans-I/O WebSocket engine (`WsEngine` / `WsClient`), `WsTransport` + `TungsteniteTransport` (`rustls`) / `FakeWsTransport`, zero-`f64` backoff+jitter, `caucion` term-curve domain, stateful field-merging `Conflator`, and anti-batch-poisoning isolation.
-- **Stage 4 & `v0.1.1` (Released)**: Full `pyxoms` ABI3 async/conflated Python API (`MarketDataClient`, background-Tokio `MarketDataStream`, frozen `Decimal`/`UTC` domain objects, lazy cancel-safe `asyncio` bridge), `criterion`/Python benchmarks, `CABLE` cauciones, `BymaOther` suffixes, configurable `WsConfig.subscription_entries`, and lossless `InstrumentCatalog.to_json()`.
+- **Stage 4 & `v0.1.2` (Current)**: Full `pyxoms` ABI3 async/conflated Python API (`MarketDataClient`, background-Tokio `MarketDataStream`, frozen `Decimal`/`UTC` domain objects, lazy cancel-safe `asyncio` bridge), `criterion`/Python benchmarks, `CABLE` cauciones, `BymaOther` suffixes, configurable `WsConfig.subscription_entries`, lossless `InstrumentCatalog.to_json()`, single-pass conflation, cancel-safe `WsClient`, structured Python error attributes, and production ABI3 PyPI packaging.
 - **`v0.2.0` (Planned)**: Optional lossless tick-by-tick stream mode (`MarketDataMessage` delivery alongside conflated snapshots).
 
 ## AI-Friendly Integration

@@ -8,14 +8,13 @@ use std::time::Duration;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
 use crate::clock::{Clock, Sleeper, SystemClock, TokioSleeper};
-use crate::config::XomsConfig;
-use crate::conflation::{ConflatedQuote, Conflator};
+use crate::config::{AuthToken, XomsConfig};
 use crate::error::{AuthError, WsError};
 use crate::rest::AuthManager;
 use crate::types::{ParsedSymbol, ProductId};
 use crate::ws::config::{process_entropy_jitter_seed, WsConfig, DEFAULT_JITTER_SEED};
 use crate::ws::state::{
-    WsCommand, WsEngine, WsEvent, WsFailureReason, WsNotification, WsState, WsStats,
+    WsCommand, WsEngine, WsEvent, WsFailureReason, WsNotification, WsState, WsStats, WsStepOutput,
 };
 use crate::ws::transport::{
     TungsteniteTransport, WsConnection, WsMessage, WsTransport, WsTransportError,
@@ -35,6 +34,26 @@ enum ConnectedAction {
     TimerTick,
 }
 
+enum TerminalState {
+    Closed,
+    Fatal(WsError),
+}
+
+fn classify_terminal(state: &WsState) -> Option<TerminalState> {
+    match state {
+        WsState::Closed => Some(TerminalState::Closed),
+        WsState::Failed(WsFailureReason::AuthUnauthorized) => {
+            Some(TerminalState::Fatal(WsError::Auth(AuthError::Unauthorized)))
+        }
+        WsState::Failed(WsFailureReason::ReconnectExhausted { attempts }) => {
+            Some(TerminalState::Fatal(WsError::ReconnectExhausted {
+                attempts: *attempts,
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// High-level async WebSocket Market Data client built on the Sans-I/O [`WsEngine`].
 pub struct WsClient {
     config: XomsConfig,
@@ -46,6 +65,8 @@ pub struct WsClient {
     connection: Option<Box<dyn WsConnection>>,
     pending_notifications: VecDeque<WsNotification>,
     pending_reconnect: Option<Duration>,
+    pending_invalidate_token: Option<AuthToken>,
+    send_in_progress: bool,
 }
 
 impl WsClient {
@@ -93,15 +114,20 @@ impl WsClient {
             connection: None,
             pending_notifications: VecDeque::new(),
             pending_reconnect: None,
+            pending_invalidate_token: None,
+            send_in_progress: false,
         })
     }
 
     /// Registers or adds [`ProductId`] subscriptions (dispatched immediately if connected).
     ///
+    /// Cancel-safe: recovers any prior cancelled in-flight operation before applying the subscription.
+    ///
     /// # Errors
     ///
     /// Returns [`WsError`] if the engine is already closed or failed, or if sending fails fatally.
     pub async fn subscribe_products(&mut self, products: Vec<ProductId>) -> Result<(), WsError> {
+        self.recover_in_flight().await?;
         self.ensure_not_terminal()?;
         let now = self.clock.now_monotonic();
         let step = self.engine.handle_event(WsEvent::Subscribe(products), now);
@@ -127,42 +153,39 @@ impl WsClient {
 
     /// Initiates authentication and WebSocket handshake (driving backoff retries until connected or failed).
     ///
+    /// Cancel-safe across all lifecycle states: if a prior `connect` or `next_event` future was
+    /// dropped during authentication, handshake, or backoff, calling `connect` again resumes cleanly.
+    ///
     /// # Errors
     ///
     /// Returns [`WsError`] on fail-fast 401 auth failure, exhausted reconnect attempts, or closed state.
     pub async fn connect(&mut self) -> Result<(), WsError> {
+        self.recover_in_flight().await?;
+        match classify_terminal(self.engine.state()) {
+            Some(TerminalState::Closed) => return Err(WsError::Closed),
+            Some(TerminalState::Fatal(err)) => return Err(err),
+            None => {}
+        }
         match self.engine.state() {
             WsState::Connected => return Ok(()),
-            WsState::Closed => return Err(WsError::Closed),
-            WsState::Failed(WsFailureReason::AuthUnauthorized) => {
-                return Err(WsError::Auth(AuthError::Unauthorized));
-            }
-            WsState::Failed(WsFailureReason::ReconnectExhausted { attempts }) => {
-                return Err(WsError::ReconnectExhausted {
-                    attempts: *attempts,
-                });
-            }
             WsState::Disconnected => {
                 let step = self
                     .engine
                     .handle_event(WsEvent::Start, self.clock.now_monotonic());
                 self.process_step_output(step).await?;
             }
-            WsState::Authenticating | WsState::Connecting | WsState::BackoffWaiting { .. } => {}
+            _ => {}
         }
 
         loop {
+            if let Some(term) = classify_terminal(self.engine.state()) {
+                return match term {
+                    TerminalState::Closed => Err(WsError::Closed),
+                    TerminalState::Fatal(err) => Err(err),
+                };
+            }
             match self.engine.state() {
                 WsState::Connected => return Ok(()),
-                WsState::Closed => return Err(WsError::Closed),
-                WsState::Failed(WsFailureReason::AuthUnauthorized) => {
-                    return Err(WsError::Auth(AuthError::Unauthorized));
-                }
-                WsState::Failed(WsFailureReason::ReconnectExhausted { attempts }) => {
-                    return Err(WsError::ReconnectExhausted {
-                        attempts: *attempts,
-                    });
-                }
                 WsState::BackoffWaiting { delay, .. } => {
                     let wait = self.pending_reconnect.take().unwrap_or(*delay);
                     self.sleeper.sleep(wait).await;
@@ -178,15 +201,18 @@ impl WsClient {
                     self.process_step_output(step).await?;
                 }
                 WsState::Authenticating | WsState::Connecting => {
-                    return Err(WsError::Config(
-                        "unexpected intermediate WebSocket state during connect".to_owned(),
-                    ));
+                    self.recover_in_flight().await?;
                 }
+                WsState::Closed | WsState::Failed(_) => unreachable!("handled above"),
             }
         }
     }
 
     /// Drives the connection forward and returns the next [`WsNotification`], or `Ok(None)` when closed.
+    ///
+    /// Cancel-safe across all lifecycle states (including authentication, WebSocket handshake,
+    /// backoff sleeps, and active reads): dropping and re-invoking `next_event` never poisons
+    /// the internal state machine.
     ///
     /// Automatically handles control `Ping`/`Pong` frames, anti-batch-poisoning resends,
     /// heartbeat ticks, idle timeouts, and reconnect backoff + token refresh.
@@ -229,14 +255,20 @@ impl WsClient {
                 return notif;
             }
 
+            self.recover_in_flight().await?;
+
+            if let Some(notif) = self.pop_pending_notification() {
+                return notif;
+            }
+
+            if let Some(term) = classify_terminal(self.engine.state()) {
+                return match term {
+                    TerminalState::Closed => Ok(None),
+                    TerminalState::Fatal(err) => Err(err),
+                };
+            }
+
             match self.engine.state().clone() {
-                WsState::Closed => return Ok(None),
-                WsState::Failed(WsFailureReason::AuthUnauthorized) => {
-                    return Err(WsError::Auth(AuthError::Unauthorized));
-                }
-                WsState::Failed(WsFailureReason::ReconnectExhausted { attempts }) => {
-                    return Err(WsError::ReconnectExhausted { attempts });
-                }
                 WsState::Disconnected => {
                     let step = self
                         .engine
@@ -256,6 +288,7 @@ impl WsClient {
                     self.step_connected(&mut control_rx, &mut control_closed)
                         .await?;
                 }
+                WsState::Closed | WsState::Failed(_) => unreachable!("handled above"),
             }
         }
     }
@@ -356,17 +389,8 @@ impl WsClient {
             let _ = conn.close().await;
         }
         self.pending_reconnect = None;
-    }
-
-    /// Returns a reference to the stateful [`Conflator`].
-    #[must_use]
-    pub fn conflator(&self) -> &Conflator {
-        self.engine.conflator()
-    }
-
-    /// Drains all updated [`ConflatedQuote`] snapshots since the last drain.
-    pub fn drain_dirty(&mut self) -> Vec<ConflatedQuote> {
-        self.engine.conflator_mut().drain_dirty()
+        self.pending_invalidate_token = None;
+        self.send_in_progress = false;
     }
 
     /// Returns the current lifecycle [`WsState`].
@@ -388,18 +412,49 @@ impl WsClient {
     }
 
     fn ensure_not_terminal(&self) -> Result<(), WsError> {
-        match self.engine.state() {
-            WsState::Closed => Err(WsError::Closed),
-            WsState::Failed(WsFailureReason::AuthUnauthorized) => {
-                Err(WsError::Auth(AuthError::Unauthorized))
-            }
-            WsState::Failed(WsFailureReason::ReconnectExhausted { attempts }) => {
-                Err(WsError::ReconnectExhausted {
-                    attempts: *attempts,
-                })
-            }
-            _ => Ok(()),
+        match classify_terminal(self.engine.state()) {
+            Some(TerminalState::Closed) => Err(WsError::Closed),
+            Some(TerminalState::Fatal(err)) => Err(err),
+            None => Ok(()),
         }
+    }
+
+    async fn recover_in_flight(&mut self) -> Result<(), WsError> {
+        if self.send_in_progress {
+            self.send_in_progress = false;
+            self.connection = None;
+            if *self.engine.state() == WsState::Connected {
+                let step = self.engine.handle_event(
+                    WsEvent::Disconnected {
+                        reason: WsTransportError::Send,
+                    },
+                    self.clock.now_monotonic(),
+                );
+                self.process_step_output(step).await?;
+            }
+        }
+
+        match self.engine.state() {
+            WsState::Authenticating => {
+                let rejected = self.pending_invalidate_token.take();
+                let step = self.execute_auth(rejected).await;
+                self.process_step_output(step).await?;
+            }
+            WsState::Connecting => {
+                self.connection = None;
+                let step = match self.engine.current_token().cloned() {
+                    Some(token) => self.execute_connect(token).await,
+                    None => self.engine.handle_event(
+                        WsEvent::ConnectFailed(WsTransportError::Connect),
+                        self.clock.now_monotonic(),
+                    ),
+                };
+                self.process_step_output(step).await?;
+            }
+            _ => {}
+        }
+
+        Ok(())
     }
 
     async fn step_connected(
@@ -471,18 +526,10 @@ impl WsClient {
             }
             ConnectedAction::Message(Ok(Some(WsMessage::Ping(payload)))) => {
                 self.engine.record_transport_activity(now);
-                let send_res = match self.connection.as_mut() {
-                    Some(c) => c.send(WsMessage::Pong(payload)).await,
-                    None => Err(WsTransportError::Closed),
-                };
-                if send_res.is_err() {
-                    self.connection = None;
-                    let step = self.engine.handle_event(
-                        WsEvent::Disconnected {
-                            reason: WsTransportError::Send,
-                        },
-                        self.clock.now_monotonic(),
-                    );
+                if let Some(step) = self
+                    .send_ws_frame(WsMessage::Pong(payload), Some(WsTransportError::Send))
+                    .await
+                {
                     return self.process_step_output(step).await;
                 }
                 Ok(())
@@ -511,10 +558,59 @@ impl WsClient {
         }
     }
 
-    async fn process_step_output(
+    async fn execute_auth(&mut self, rejected: Option<AuthToken>) -> WsStepOutput {
+        if let Some(rejected) = rejected {
+            self.pending_invalidate_token = Some(rejected.clone());
+            self.auth.invalidate_if_matches(&rejected).await;
+            self.pending_invalidate_token = None;
+        }
+        let event = match self.auth.get_token().await {
+            Ok(token) => WsEvent::AuthSucceeded(token),
+            Err(err) => WsEvent::AuthFailed(err),
+        };
+        self.engine.handle_event(event, self.clock.now_monotonic())
+    }
+
+    async fn execute_connect(&mut self, token: AuthToken) -> WsStepOutput {
+        let ws_url = self.config.ws_url().clone();
+        let event = match self.transport.connect(ws_url, token).await {
+            Ok(conn) => {
+                self.connection = Some(conn);
+                WsEvent::Connected
+            }
+            Err(err) => {
+                self.connection = None;
+                WsEvent::ConnectFailed(err)
+            }
+        };
+        self.engine.handle_event(event, self.clock.now_monotonic())
+    }
+
+    async fn send_ws_frame(
         &mut self,
-        initial: crate::ws::state::WsStepOutput,
-    ) -> Result<(), WsError> {
+        message: WsMessage,
+        override_reason: Option<WsTransportError>,
+    ) -> Option<WsStepOutput> {
+        self.send_in_progress = true;
+        let send_res = match self.connection.as_mut() {
+            Some(conn) => conn.send(message).await,
+            None => Err(WsTransportError::Closed),
+        };
+        self.send_in_progress = false;
+        match send_res {
+            Ok(()) => None,
+            Err(err) => {
+                self.connection = None;
+                let reason = override_reason.unwrap_or(err);
+                Some(
+                    self.engine
+                        .handle_event(WsEvent::Disconnected { reason }, self.clock.now_monotonic()),
+                )
+            }
+        }
+    }
+
+    async fn process_step_output(&mut self, initial: WsStepOutput) -> Result<(), WsError> {
         let mut queue = VecDeque::new();
         for notif in initial.notifications {
             self.pending_notifications.push_back(notif);
@@ -523,66 +619,24 @@ impl WsClient {
 
         while let Some(cmd) = queue.pop_front() {
             let follow_up = match cmd {
-                WsCommand::AcquireAuthToken => {
-                    let event = match self.auth.get_token().await {
-                        Ok(token) => WsEvent::AuthSucceeded(token),
-                        Err(err) => WsEvent::AuthFailed(err),
-                    };
-                    Some(self.engine.handle_event(event, self.clock.now_monotonic()))
-                }
+                WsCommand::AcquireAuthToken => Some(self.execute_auth(None).await),
                 WsCommand::InvalidateAndRefreshAuth { rejected } => {
-                    self.auth.invalidate_if_matches(&rejected).await;
-                    let event = match self.auth.get_token().await {
-                        Ok(token) => WsEvent::AuthSucceeded(token),
-                        Err(err) => WsEvent::AuthFailed(err),
-                    };
-                    Some(self.engine.handle_event(event, self.clock.now_monotonic()))
+                    Some(self.execute_auth(Some(rejected)).await)
                 }
-                WsCommand::Connect { token } => {
-                    let ws_url = self.config.ws_url().clone();
-                    let event = match self.transport.connect(ws_url, token).await {
-                        Ok(conn) => {
-                            self.connection = Some(conn);
-                            WsEvent::Connected
-                        }
-                        Err(err) => {
-                            self.connection = None;
-                            WsEvent::ConnectFailed(err)
-                        }
-                    };
-                    Some(self.engine.handle_event(event, self.clock.now_monotonic()))
-                }
+                WsCommand::Connect { token } => Some(self.execute_connect(token).await),
                 WsCommand::SendText(payload) => {
-                    let send_res = match self.connection.as_mut() {
-                        Some(conn) => conn.send(WsMessage::Text(payload)).await,
-                        None => Err(WsTransportError::Closed),
-                    };
-                    if let Err(err) = send_res {
-                        self.connection = None;
+                    let step = self.send_ws_frame(WsMessage::Text(payload), None).await;
+                    if step.is_some() {
                         queue.clear();
-                        Some(self.engine.handle_event(
-                            WsEvent::Disconnected { reason: err },
-                            self.clock.now_monotonic(),
-                        ))
-                    } else {
-                        None
                     }
+                    step
                 }
                 WsCommand::SendPing => {
-                    let send_res = match self.connection.as_mut() {
-                        Some(conn) => conn.send(WsMessage::Ping(Vec::new())).await,
-                        None => Err(WsTransportError::Closed),
-                    };
-                    if let Err(err) = send_res {
-                        self.connection = None;
+                    let step = self.send_ws_frame(WsMessage::Ping(Vec::new()), None).await;
+                    if step.is_some() {
                         queue.clear();
-                        Some(self.engine.handle_event(
-                            WsEvent::Disconnected { reason: err },
-                            self.clock.now_monotonic(),
-                        ))
-                    } else {
-                        None
                     }
+                    step
                 }
                 WsCommand::CloseConnection => {
                     if let Some(mut conn) = self.connection.take() {
@@ -635,6 +689,7 @@ mod tests {
     use super::*;
     use crate::clock::{FakeClock, FakeSleeper};
     use crate::config::{Credentials, Environment};
+    use crate::conflation::Conflator;
     use crate::rest::transport::{
         HttpFuture, HttpRequest, HttpResponse, HttpTransport, HttpTransportError,
     };
@@ -742,6 +797,7 @@ mod tests {
         client.subscribe_symbols(["SYNA", "SYNBAD"]).await.unwrap();
         client.connect().await.unwrap();
 
+        let mut conflator = Conflator::new();
         assert!(matches!(
             client.next_event().await.unwrap(),
             Some(WsNotification::Connected)
@@ -750,10 +806,12 @@ mod tests {
             client.next_event().await.unwrap(),
             Some(WsNotification::ProductPruned { .. })
         ));
-        assert!(matches!(
-            client.next_event().await.unwrap(),
-            Some(WsNotification::MarketData(_))
-        ));
+        match client.next_event().await.unwrap() {
+            Some(WsNotification::MarketData(msg)) => {
+                conflator.ingest(&msg);
+            }
+            other => panic!("expected MarketData, got {other:?}"),
+        }
         assert!(matches!(
             client.next_event().await.unwrap(),
             Some(WsNotification::Disconnected {
@@ -764,16 +822,18 @@ mod tests {
             client.next_event().await.unwrap(),
             Some(WsNotification::Connected)
         ));
-        assert!(matches!(
-            client.next_event().await.unwrap(),
-            Some(WsNotification::MarketData(_))
-        ));
+        match client.next_event().await.unwrap() {
+            Some(WsNotification::MarketData(msg)) => {
+                conflator.ingest(&msg);
+            }
+            other => panic!("expected MarketData, got {other:?}"),
+        }
 
         // Conflated state retained BI from conn_1 while merging LA from conn_2.
-        let quote = client.conflator().get_by_symbol("SYNA").unwrap();
+        let quote = conflator.get_by_symbol("SYNA").unwrap();
         assert_eq!(quote.best_bid().unwrap().price, Decimal::new(1005, 1));
         assert_eq!(quote.last.as_ref().unwrap().price, Decimal::new(10125, 2));
-        assert_eq!(client.drain_dirty().len(), 1);
+        assert_eq!(conflator.drain_dirty().len(), 1);
         assert!(client
             .pruned_products()
             .contains(&ProductId::rofx("SYNBAD").unwrap()));
@@ -1188,5 +1248,241 @@ mod tests {
             }
             other => panic!("expected smd text, got {other:?}"),
         }
+    }
+
+    #[derive(Default)]
+    struct StickyGate {
+        released: std::sync::atomic::AtomicBool,
+        notify: tokio::sync::Notify,
+    }
+
+    impl StickyGate {
+        fn release(&self) {
+            self.released
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+
+        async fn wait(&self) {
+            loop {
+                if self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let notified = self.notify.notified();
+                if self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+
+    struct GatedAuthHttp {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_gate: Arc<StickyGate>,
+        token: &'static str,
+    }
+
+    impl HttpTransport for GatedAuthHttp {
+        fn send<'a>(&'a self, _request: HttpRequest) -> HttpFuture<'a> {
+            let started = self.started.lock().unwrap().take();
+            let gate = self.release_gate.clone();
+            let token = self.token;
+            Box::pin(async move {
+                if let Some(tx) = started {
+                    let _ = tx.send(());
+                }
+                gate.wait().await;
+                Ok(HttpResponse::new(
+                    200,
+                    [("X-Auth-Token", token)],
+                    Vec::new(),
+                ))
+            })
+        }
+    }
+
+    struct GatedDialWsTransport {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_gate: Arc<StickyGate>,
+        outcomes: Arc<std::sync::Mutex<VecDeque<Result<FakeWsConnectionScript, WsTransportError>>>>,
+    }
+
+    impl WsTransport for GatedDialWsTransport {
+        fn connect<'a>(
+            &'a self,
+            _url: url::Url,
+            _token: AuthToken,
+        ) -> crate::ws::transport::WsFuture<'a, Box<dyn WsConnection>> {
+            let started = self.started.lock().unwrap().take();
+            let gate = self.release_gate.clone();
+            let outcomes = self.outcomes.clone();
+            Box::pin(async move {
+                if let Some(tx) = started {
+                    let _ = tx.send(());
+                }
+                gate.wait().await;
+                let next = outcomes
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Err(WsTransportError::Connect));
+                let script = next?;
+                Ok(Box::new(FakeWsConnectionScriptWrapper::from(script)) as Box<dyn WsConnection>)
+            })
+        }
+    }
+
+    struct FakeWsConnectionScriptWrapper {
+        inner: FakeWsTransport,
+        conn: Option<Box<dyn WsConnection>>,
+    }
+
+    impl From<FakeWsConnectionScript> for FakeWsConnectionScriptWrapper {
+        fn from(script: FakeWsConnectionScript) -> Self {
+            Self {
+                inner: FakeWsTransport::with_outcomes([Ok(script)]),
+                conn: None,
+            }
+        }
+    }
+
+    impl WsConnection for FakeWsConnectionScriptWrapper {
+        fn send<'a>(&'a mut self, message: WsMessage) -> crate::ws::transport::WsFuture<'a, ()> {
+            Box::pin(async move {
+                if self.conn.is_none() {
+                    let c = self
+                        .inner
+                        .connect(
+                            url::Url::parse("wss://api.remarkets.example.test/").unwrap(),
+                            AuthToken::new("tok").unwrap(),
+                        )
+                        .await?;
+                    self.conn = Some(c);
+                }
+                self.conn.as_mut().unwrap().send(message).await
+            })
+        }
+
+        fn next_message<'a>(&'a mut self) -> crate::ws::transport::WsFuture<'a, Option<WsMessage>> {
+            Box::pin(async move {
+                if self.conn.is_none() {
+                    let c = self
+                        .inner
+                        .connect(
+                            url::Url::parse("wss://api.remarkets.example.test/").unwrap(),
+                            AuthToken::new("tok").unwrap(),
+                        )
+                        .await?;
+                    self.conn = Some(c);
+                }
+                self.conn.as_mut().unwrap().next_message().await
+            })
+        }
+
+        fn close<'a>(&'a mut self) -> crate::ws::transport::WsFuture<'a, ()> {
+            Box::pin(async move {
+                if let Some(c) = self.conn.as_mut() {
+                    c.close().await
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn next_event_is_cancel_safe_during_authentication() {
+        let clock = fake_clock();
+        let sleeper = Arc::new(FakeSleeper::new(clock.clone()));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let auth_gate = Arc::new(StickyGate::default());
+        let http = Arc::new(GatedAuthHttp {
+            started: std::sync::Mutex::new(Some(started_tx)),
+            release_gate: auth_gate.clone(),
+            token: "tok-cancel-auth",
+        });
+        let auth = Arc::new(AuthManager::new(synth_config(), http, clock.clone()));
+        let conn = FakeWsConnectionScript::from_text_frames([
+            r#"{"type":"Md","timestamp":1700000000,"instrumentId":{"symbol":"SYNA","marketId":"ROFX"},"marketData":{"LA":{"price":105.0}}}"#,
+        ]);
+        let ws_transport = Arc::new(FakeWsTransport::with_outcomes([Ok(conn)]));
+
+        let mut client = WsClient::with_components(
+            synth_config(),
+            WsConfig::default(),
+            auth,
+            ws_transport,
+            clock,
+            sleeper,
+        )
+        .unwrap();
+        client.subscribe_symbols(["SYNA"]).await.unwrap();
+
+        tokio::select! {
+            _ = client.next_event() => panic!("next_event completed before auth gate released"),
+            _ = started_rx => {}
+        }
+        assert_eq!(*client.state(), WsState::Authenticating);
+
+        auth_gate.release();
+        assert!(matches!(
+            client.next_event().await.unwrap(),
+            Some(WsNotification::Connected)
+        ));
+        assert!(matches!(
+            client.next_event().await.unwrap(),
+            Some(WsNotification::MarketData(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn next_event_is_cancel_safe_during_ws_handshake() {
+        let clock = fake_clock();
+        let sleeper = Arc::new(FakeSleeper::new(clock.clone()));
+        let http = Arc::new(ScriptedAuthHttp::new(vec![Ok(HttpResponse::new(
+            200,
+            [("X-Auth-Token", "tok-cancel-ws")],
+            Vec::new(),
+        ))]));
+        let auth = Arc::new(AuthManager::new(synth_config(), http, clock.clone()));
+
+        let (dial_started_tx, dial_started_rx) = tokio::sync::oneshot::channel();
+        let dial_gate = Arc::new(StickyGate::default());
+        let conn = FakeWsConnectionScript::from_text_frames([
+            r#"{"type":"Md","timestamp":1700000000,"instrumentId":{"symbol":"SYNA","marketId":"ROFX"},"marketData":{"LA":{"price":106.5}}}"#,
+        ]);
+        let ws_transport = Arc::new(GatedDialWsTransport {
+            started: std::sync::Mutex::new(Some(dial_started_tx)),
+            release_gate: dial_gate.clone(),
+            outcomes: Arc::new(std::sync::Mutex::new(VecDeque::from([Ok(conn)]))),
+        });
+
+        let mut client = WsClient::with_components(
+            synth_config(),
+            WsConfig::default(),
+            auth,
+            ws_transport,
+            clock,
+            sleeper,
+        )
+        .unwrap();
+        client.subscribe_symbols(["SYNA"]).await.unwrap();
+
+        tokio::select! {
+            _ = client.next_event() => panic!("next_event completed before handshake gate released"),
+            _ = dial_started_rx => {}
+        }
+        assert_eq!(*client.state(), WsState::Connecting);
+
+        dial_gate.release();
+        assert!(matches!(
+            client.next_event().await.unwrap(),
+            Some(WsNotification::Connected)
+        ));
+        assert!(matches!(
+            client.next_event().await.unwrap(),
+            Some(WsNotification::MarketData(_))
+        ));
     }
 }

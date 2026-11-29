@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pytest
 
-from pyxoms import AuthError, ProductId, WsConfig
+from pyxoms import AuthError, ProductId, RestError, WsConfig, WsError
 from pyxoms._pyxoms import _testing
 
 
@@ -43,8 +43,28 @@ def test_client_fetch_catalog_via_asyncio_run_and_auth_401() -> None:
     assert fut is not None and fut.min_price_increment == Decimal("0.10")
 
     failing_client = _testing.create_synthetic_client("[]", auth_status=401)
-    with pytest.raises(AuthError):
+    with pytest.raises(AuthError) as auth_exc:
         asyncio.run(failing_client.fetch_instruments_all())
+    assert auth_exc.value.status == 401
+
+    rate_limited = _testing.create_synthetic_client(
+        "[]",
+        http_status=429,
+        retry_after_secs=7,
+        max_retries=0,
+    )
+    with pytest.raises(RestError) as rl_exc:
+        asyncio.run(rate_limited.fetch_instruments_all())
+    assert rl_exc.value.status == 429
+    assert rl_exc.value.retry_after_secs == 7
+    assert rl_exc.value.path == "/rest/instruments/all"
+
+    server_err = _testing.create_synthetic_client("[]", http_status=503, max_retries=0)
+    with pytest.raises(RestError) as srv_exc:
+        asyncio.run(server_err.fetch_instruments_all())
+    assert srv_exc.value.status == 503
+    assert srv_exc.value.retry_after_secs is None
+    assert srv_exc.value.path == "/rest/instruments/all"
 
 
 def test_client_releases_gil_and_cancels_cleanly_without_loop_errors() -> None:
@@ -330,5 +350,24 @@ def test_stream_supports_cable_byma_other_and_custom_subscription_entries() -> N
             assert stream.caucion_curve("DOLAR").is_empty is True
 
             hold_gate.release()
+
+    asyncio.run(run())
+
+
+def test_async_panic_surfaces_as_runtime_error_and_start_timeout_closes_stream() -> None:
+    async def run() -> None:
+        with pytest.raises(RuntimeError, match="panic"):
+            await _testing.trigger_async_panic()
+
+        blocked_connect = _testing.SyntheticGate()
+        stream = _testing.create_synthetic_stream(
+            [],
+            symbols=["SYNA"],
+            connect_gate=blocked_connect,
+        )
+        with pytest.raises(WsError):
+            await stream.start(timeout_ms=25)
+        assert stream.is_closed is True
+        blocked_connect.release()
 
     asyncio.run(run())

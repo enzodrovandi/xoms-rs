@@ -1,5 +1,7 @@
 //! Inbound WebSocket frame router and `status: ERROR` missing-product parser.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -43,15 +45,21 @@ pub enum InboundFrame {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawInboundEnvelope {
-    #[serde(rename = "type")]
-    frame_type: Option<String>,
-    status: Option<String>,
-    description: Option<String>,
-    message: Option<String>,
-    timestamp: Option<Box<RawValue>>,
-    instrument_id: Option<Box<RawValue>>,
-    market_data: Option<Box<RawValue>>,
+struct RawInboundEnvelope<'a> {
+    #[serde(rename = "type", borrow)]
+    frame_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    status: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    description: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    message: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    timestamp: Option<&'a RawValue>,
+    #[serde(borrow)]
+    instrument_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    market_data: Option<&'a RawValue>,
 }
 
 /// Extracts `<SYM>:<MKT>` from Primary missing-product error descriptions.
@@ -89,7 +97,7 @@ pub fn parse_missing_product(description: &str) -> Option<ProductId> {
 ///
 /// Returns [`ProtocolError`] if the payload is not valid JSON or an `Md` frame is malformed.
 pub fn parse_inbound_frame(payload: &str) -> Result<InboundFrame, ProtocolError> {
-    let envelope: RawInboundEnvelope =
+    let envelope: RawInboundEnvelope<'_> =
         serde_json::from_str(payload).map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
 
     let is_error_status = envelope
@@ -102,11 +110,13 @@ pub fn parse_inbound_frame(payload: &str) -> Result<InboundFrame, ProtocolError>
         .is_some_and(|t| t.eq_ignore_ascii_case("ERROR"));
 
     if is_error_status || is_error_type {
-        let status = envelope.status.unwrap_or_else(|| "ERROR".to_owned());
+        let status = envelope
+            .status
+            .map_or_else(|| "ERROR".to_owned(), Cow::into_owned);
         let description = envelope
             .description
             .or(envelope.message)
-            .unwrap_or_default();
+            .map_or_else(String::new, Cow::into_owned);
         let missing_product = parse_missing_product(&description);
         return Ok(InboundFrame::Error(ProtocolErrorFrame {
             status,
@@ -132,8 +142,8 @@ pub fn parse_inbound_frame(payload: &str) -> Result<InboundFrame, ProtocolError>
     }
 
     Ok(InboundFrame::Unknown {
-        frame_type: envelope.frame_type,
-        status: envelope.status,
+        frame_type: envelope.frame_type.map(Cow::into_owned),
+        status: envelope.status.map(Cow::into_owned),
     })
 }
 

@@ -1,5 +1,6 @@
 //! Instrument catalog decoder and BYMA/ROFX query helpers.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use jiff::civil::Date;
@@ -58,6 +59,7 @@ pub struct Instrument {
 pub struct InstrumentCatalog {
     instruments: Vec<Instrument>,
     by_symbol: BTreeMap<String, usize>,
+    skipped_count: usize,
 }
 
 impl InstrumentCatalog {
@@ -80,7 +82,19 @@ impl InstrumentCatalog {
         Self {
             instruments: deduped,
             by_symbol,
+            skipped_count: 0,
         }
+    }
+
+    fn with_skipped_count(mut self, skipped_count: usize) -> Self {
+        self.skipped_count = skipped_count;
+        self
+    }
+
+    /// Returns the number of malformed instrument rows skipped while decoding this catalog.
+    #[must_use]
+    pub const fn skipped_count(&self) -> usize {
+        self.skipped_count
     }
 
     /// Parses an [`InstrumentCatalog`] from UTF-8 JSON bytes.
@@ -98,12 +112,13 @@ impl InstrumentCatalog {
     /// Parses an [`InstrumentCatalog`] from a JSON string.
     ///
     /// Supports top-level arrays `[...]` and enveloped objects containing `instruments`,
-    /// `data`, or `securities`. Rejects `status: "ERROR"` envelopes.
+    /// `data`, or `securities`. Rejects `status: "ERROR"` envelopes, and skips individual
+    /// malformed rows (recording them in [`Self::skipped_count`]) so one bad instrument
+    /// record does not poison the entire catalog.
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError`] when JSON syntax is invalid, the envelope reports `ERROR`,
-    /// or a numeric field contains an invalid decimal.
+    /// Returns [`ProtocolError`] when top-level JSON syntax is invalid or the envelope reports `ERROR`.
     pub fn parse_json_str(input: &str) -> Result<Self, ProtocolError> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -112,21 +127,21 @@ impl InstrumentCatalog {
             ));
         }
 
-        let raw_items: Vec<Option<Box<RawValue>>> = if trimmed.starts_with('[') {
+        let raw_items: Vec<Option<&RawValue>> = if trimmed.starts_with('[') {
             serde_json::from_str(trimmed)
                 .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?
         } else {
-            let envelope: RawCatalogEnvelope = serde_json::from_str(trimmed)
+            let envelope: RawCatalogEnvelope<'_> = serde_json::from_str(trimmed)
                 .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
             if envelope
                 .status
                 .as_deref()
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("ERROR"))
             {
-                let reason = envelope
-                    .message
-                    .or(envelope.description)
-                    .unwrap_or_else(|| "catalog endpoint returned ERROR status".to_owned());
+                let reason = envelope.message.or(envelope.description).map_or_else(
+                    || "catalog endpoint returned ERROR status".to_owned(),
+                    Cow::into_owned,
+                );
                 return Err(ProtocolError::InvalidField {
                     field: "status",
                     reason,
@@ -140,6 +155,7 @@ impl InstrumentCatalog {
         };
 
         let mut instruments = Vec::with_capacity(raw_items.len());
+        let mut skipped_count = 0usize;
         for raw_opt in raw_items {
             let Some(raw) = raw_opt else {
                 continue;
@@ -147,14 +163,20 @@ impl InstrumentCatalog {
             if raw.get().trim() == "null" {
                 continue;
             }
-            let item: RawCatalogItem = serde_json::from_str(raw.get())
-                .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
-            if let Some(inst) = parse_catalog_item(item)? {
-                instruments.push(inst);
+            let Ok(item) = serde_json::from_str::<RawCatalogItem<'_>>(raw.get()) else {
+                skipped_count = skipped_count.saturating_add(1);
+                continue;
+            };
+            match parse_catalog_item(item) {
+                Ok(Some(inst)) => instruments.push(inst),
+                Ok(None) => {}
+                Err(_) => {
+                    skipped_count = skipped_count.saturating_add(1);
+                }
             }
         }
 
-        Ok(Self::from_instruments(instruments))
+        Ok(Self::from_instruments(instruments).with_skipped_count(skipped_count))
     }
 
     /// Returns the number of unique instruments in the catalog.
@@ -354,50 +376,75 @@ impl<'a> SerializableCatalogItem<'a> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawCatalogEnvelope {
-    status: Option<String>,
-    message: Option<String>,
-    description: Option<String>,
-    instruments: Option<Vec<Option<Box<RawValue>>>>,
-    data: Option<Vec<Option<Box<RawValue>>>>,
-    securities: Option<Vec<Option<Box<RawValue>>>>,
+struct RawCatalogEnvelope<'a> {
+    #[serde(borrow)]
+    status: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    message: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    description: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    instruments: Option<Vec<Option<&'a RawValue>>>,
+    #[serde(borrow)]
+    data: Option<Vec<Option<&'a RawValue>>>,
+    #[serde(borrow)]
+    securities: Option<Vec<Option<&'a RawValue>>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawInstrumentId {
-    symbol: Option<String>,
-    market_id: Option<String>,
+struct RawInstrumentId<'a> {
+    #[serde(borrow)]
+    symbol: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    market_id: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawSegmentObj {
-    market_segment_id: Option<String>,
-    id: Option<String>,
+struct RawSegmentObj<'a> {
+    #[serde(borrow)]
+    market_segment_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawCatalogItem {
-    instrument_id: Option<RawInstrumentId>,
-    symbol: Option<String>,
-    market_id: Option<String>,
-    segment: Option<Box<RawValue>>,
-    cfi_code: Option<String>,
-    cficode: Option<String>,
-    currency: Option<String>,
-    maturity_date: Option<Box<RawValue>>,
-    min_price_increment: Option<Box<RawValue>>,
-    tick_size: Option<Box<RawValue>>,
-    min_trade_vol: Option<Box<RawValue>>,
-    max_trade_vol: Option<Box<RawValue>>,
-    contract_multiplier: Option<Box<RawValue>>,
-    round_lot: Option<Box<RawValue>>,
-    security_description: Option<String>,
+struct RawCatalogItem<'a> {
+    #[serde(borrow)]
+    instrument_id: Option<RawInstrumentId<'a>>,
+    #[serde(borrow)]
+    symbol: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    market_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    segment: Option<&'a RawValue>,
+    #[serde(borrow)]
+    cfi_code: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    cficode: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    currency: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    maturity_date: Option<&'a RawValue>,
+    #[serde(borrow)]
+    min_price_increment: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tick_size: Option<&'a RawValue>,
+    #[serde(borrow)]
+    min_trade_vol: Option<&'a RawValue>,
+    #[serde(borrow)]
+    max_trade_vol: Option<&'a RawValue>,
+    #[serde(borrow)]
+    contract_multiplier: Option<&'a RawValue>,
+    #[serde(borrow)]
+    round_lot: Option<&'a RawValue>,
+    #[serde(borrow)]
+    security_description: Option<Cow<'a, str>>,
 }
 
-fn parse_catalog_item(item: RawCatalogItem) -> Result<Option<Instrument>, ProtocolError> {
+fn parse_catalog_item(item: RawCatalogItem<'_>) -> Result<Option<Instrument>, ProtocolError> {
     let (raw_symbol, raw_market_id) = match item.instrument_id {
         Some(id) => (id.symbol.or(item.symbol), id.market_id.or(item.market_id)),
         None => (item.symbol, item.market_id),
@@ -413,23 +460,21 @@ fn parse_catalog_item(item: RawCatalogItem) -> Result<Option<Instrument>, Protoc
     };
 
     let parsed = ParsedSymbol::parse(&symbol).ok();
-    let segment = parse_segment(item.segment.as_deref())?;
+    let segment = parse_segment(item.segment)?;
     let cfi_code = item
         .cfi_code
         .or(item.cficode)
         .and_then(|s| non_empty_trimmed(&s));
     let currency = item.currency.and_then(|s| non_empty_trimmed(&s));
-    let maturity_date = parse_maturity_date(item.maturity_date.as_deref())?;
+    let maturity_date = parse_maturity_date(item.maturity_date)?;
     let min_price_increment =
-        parse_catalog_optional_decimal("minPriceIncrement", item.min_price_increment.as_deref())?;
-    let tick_size = parse_catalog_optional_decimal("tickSize", item.tick_size.as_deref())?;
-    let min_trade_vol =
-        parse_catalog_optional_decimal("minTradeVol", item.min_trade_vol.as_deref())?;
-    let max_trade_vol =
-        parse_catalog_optional_decimal("maxTradeVol", item.max_trade_vol.as_deref())?;
+        parse_catalog_optional_decimal("minPriceIncrement", item.min_price_increment)?;
+    let tick_size = parse_catalog_optional_decimal("tickSize", item.tick_size)?;
+    let min_trade_vol = parse_catalog_optional_decimal("minTradeVol", item.min_trade_vol)?;
+    let max_trade_vol = parse_catalog_optional_decimal("maxTradeVol", item.max_trade_vol)?;
     let contract_multiplier =
-        parse_catalog_optional_decimal("contractMultiplier", item.contract_multiplier.as_deref())?;
-    let round_lot = parse_catalog_optional_decimal("roundLot", item.round_lot.as_deref())?;
+        parse_catalog_optional_decimal("contractMultiplier", item.contract_multiplier)?;
+    let round_lot = parse_catalog_optional_decimal("roundLot", item.round_lot)?;
     let security_description = item
         .security_description
         .and_then(|s| non_empty_trimmed(&s));
@@ -499,7 +544,7 @@ fn parse_segment(raw: Option<&RawValue>) -> Result<Option<String>, ProtocolError
         return Ok(non_empty_trimmed(&text));
     }
     if trimmed.starts_with('{') {
-        let obj: RawSegmentObj = serde_json::from_str(trimmed)
+        let obj: RawSegmentObj<'_> = serde_json::from_str(trimmed)
             .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
         return Ok(obj
             .market_segment_id
@@ -671,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_error_status_and_invalid_decimal_without_f64() {
+    fn rejects_error_status_and_skips_invalid_rows_resiliently() {
         let err_env = r#"{"status":"ERROR","message":"upstream unavailable"}"#;
         assert!(matches!(
             InstrumentCatalog::parse_json_str(err_env),
@@ -681,14 +726,15 @@ mod tests {
             })
         ));
 
-        let bad_dec = r#"[{"symbol":"SYNA","minPriceIncrement":"not-a-decimal"}]"#;
-        assert!(matches!(
-            InstrumentCatalog::parse_json_str(bad_dec),
-            Err(ProtocolError::InvalidDecimal {
-                field: "minPriceIncrement",
-                ..
-            })
-        ));
+        let mixed = r#"[
+            {"symbol":"SYNA","minPriceIncrement":"not-a-decimal"},
+            {"symbol":"SYNB","minPriceIncrement":"0.50"}
+        ]"#;
+        let catalog = InstrumentCatalog::parse_json_str(mixed).unwrap();
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog.skipped_count(), 1);
+        assert!(catalog.contains("SYNB"));
+        assert!(!catalog.contains("SYNA"));
     }
 
     #[test]

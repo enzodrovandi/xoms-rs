@@ -246,6 +246,18 @@ def test_catalog_preserves_decimals_utc_dates_byma_and_caucion() -> None:
     assert other_inst is not None and other_inst.parsed is not None
     assert other_inst.parsed.kind == "byma_other"
 
+    mixed_payload = json.dumps(
+        [
+            {"instrumentId": {"symbol": "SYNBAD_ROW", "marketId": "ROFX"}, "tickSize": "N/A"},
+            {"instrumentId": {"symbol": "SYNGOOD_ROW", "marketId": "ROFX"}, "tickSize": "0.25"},
+        ]
+    )
+    resilient = InstrumentCatalog.parse_json(mixed_payload)
+    assert len(resilient) == 1
+    assert resilient.skipped_count == 1
+    assert resilient.contains("SYNGOOD_ROW")
+    assert not resilient.contains("SYNBAD_ROW")
+
 
 def test_conflator_delta_merge_book_clear_and_batch_gil_release() -> None:
     conflator = Conflator()
