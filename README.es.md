@@ -29,6 +29,7 @@ uv run python examples/adapter_pattern.py
 # 3. Ejecutar benchmarks sintéticos offline
 cargo bench -p xoms-core --bench market_data_bench -- --warm-up-time 0.2 --measurement-time 0.5
 uv run python benchmarks/bench_pyxoms.py
+uv run python benchmarks/compare_pure_python.py
 
 # 4. Replicar CI localmente (Rust + Python 3.12 y 3.14 sobre HEAD)
 ./scripts/ci-local.sh
