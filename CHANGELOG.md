@@ -24,3 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `AuthManager` and `TokenCache` (`/auth/getToken`, 50-minute monotonic TTL via `Clock`, single-flight refresh, stale-401 protection).
   - `InstrumentCatalog` parser supporting `/rest/instruments/{all,details}` formats with exact `Decimal` fields, UTC maturity dates, and non-collapsed BYMA settlements.
   - `RestClient` with injectable `Sleeper`/`FakeSleeper`, single `401` refresh retry, bounded `429`/`5xx` backoff, and `/all` -> `/details` fallback.
+- Stage 3 BYMA caucion domain, stateful conflation, and Sans-I/O WebSocket engine in `xoms-core`:
+  - Shared `Sleeper`/`FakeSleeper`/`TokioSleeper` in `clock`, `ProductId` ordering, deduplicated `SubscribeMarketData::for_products`, single-pass `parse_inbound_frame`, >28-digit `Decimal` rounding fallback, and `HttpTransportError::Tls` classification.
+  - `caucion` module (`CaucionCurrency`, `CaucionTerm` `1..=365` days, `CaucionSymbol`, `CaucionCurve<T>`), `InstrumentKind::BymaCaucion`, `InstrumentCatalog::caucion_curve`, and wire/domain decoupling on `MarketDataMessage` (`parsed_symbol: Option<ParsedSymbol>`, `has_bids`, `has_offers`).
+  - Stateful field-merging `Conflator` & `ConflatedQuote` preserving books/metrics across partial `Md` deltas, clearing books on explicit `[]`, and exposing `byma_settlements` and `caucion_curve`.
+  - Sans-I/O `WsEngine` + async `WsClient` with `WsTransport`/`TungsteniteTransport` (`tokio-tungstenite` + `rustls`), `FakeWsTransport`, zero-`f64` exponential backoff+jitter, anti-batch-poisoning symbol pruning, fail-fast auth 401, WS 401 single refresh, and deterministic simulation `proptest` coverage.

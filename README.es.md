@@ -45,7 +45,7 @@ Consultar [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) para el detalle técn
 - **Etapa 0 (Completada)**: Base OSS, doble licencia, `cargo-deny`, CI local/remota, esqueleto del workspace y capa AI-friendly.
 - **Etapa 1 (Completada)**: Dominio y protocolo (`config` con guardas, secretos redactados, `Clock`, `BymaSettlementQuotes`, orden estricto `smd`, parser dual `Md` con `rust_decimal` y `jiff::Timestamp`, y parser de errores `status: ERROR`).
 - **Etapa 2 (Completada)**: Cliente REST asíncrono (`auth` `/auth/getToken` con TTL monotónico de 50m, `ReqwestTransport` sobre `rustls`, `InstrumentCatalog` y `RestClient` con refresh ante `401` y reintentos acotados).
-- **Etapa 3**: Motor WebSocket con trait `WsTransport`, `FakeTransport`, reconexión con jitter, conflación y aislamiento ante *batch poisoning*.
+- **Etapa 3 (Completada)**: Motor WebSocket Sans-I/O (`WsEngine` / `WsClient`), `WsTransport` + `TungsteniteTransport` (`rustls`) / `FakeWsTransport`, reconexión exponencial con jitter sin `f64`, módulo de cauciones (`caucion`), `Conflator` con estado por campo y aislamiento ante *batch poisoning*.
 - **Etapa 4**: API completa en `pyxoms` y benchmarks de latencia.
 
 ## Integración asistida por IA

@@ -24,7 +24,8 @@ Load this skill before implementing or modifying Primary/xOMS authentication, ca
 
 | Scenario | Required Behavior |
 |---|---|
-| `Md` message payload format | Support both current object format (`BI`/`OF`/`LA`) and legacy `marketData.entries[]`. |
+| `Md` message payload format | Support both current object format (`BI`/`OF`/`LA`) and legacy `marketData.entries[]`; track `has_bids`/`has_offers` so conflation retains omitted books and clears only on explicit `[]`. |
+| BYMA cauciones (`PESOS`/`DOLAR`) | Classify `MERV - XMEV - <PESOS\|DOLAR> - <1..=365>D` into `InstrumentKind::BymaCaucion` (`caucion::CaucionSymbol`); keep non-standard `MERV` rows as `parsed_symbol: None` so wire `Md`/`smd` never breaks. |
 | Index symbols (`DLR/SPOT`, `DOLAR/MTR`) | Subscribe `INDEX_MD_ENTRIES` (includes `IV`); fall back `last` to `IV` when `LA` is absent. |
 | `status: ERROR` missing product | Parse `<SYM>:<MKT>`, remove symbol from active batch, and resend remaining symbols without dropping the WS connection. |
 | `timestamp` field type | Parse ISO-8601 strings and numeric epochs in seconds, ms, us, or ns into UTC. |

@@ -45,7 +45,7 @@ See [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) for the rationale behind th
 - **Stage 0 (Done)**: OSS governance, dual license, `cargo-deny`, CI parity (`scripts/ci-local.sh`), workspace skeleton, and AI integration layer.
 - **Stage 1 (Done)**: Domain & protocol (`config` environment guards, `SecretString`, `Clock`, `BymaSettlementQuotes`, strict `smd` field ordering, dual `Md` parser with `rust_decimal` and `jiff::Timestamp`, and `status: ERROR` missing-product parser).
 - **Stage 2 (Done)**: Async REST client (`auth` `/auth/getToken` with 50m monotonic TTL, `ReqwestTransport` over `rustls`, `InstrumentCatalog`, and `RestClient` with 401 refresh and bounded retries).
-- **Stage 3**: WebSocket engine with `WsTransport` trait, `FakeTransport`, backoff+jitter, conflation, and anti-batch-poisoning isolation.
+- **Stage 3 (Done)**: Sans-I/O WebSocket engine (`WsEngine` / `WsClient`), `WsTransport` + `TungsteniteTransport` (`rustls`) / `FakeWsTransport`, zero-`f64` backoff+jitter, `caucion` term-curve domain, stateful field-merging `Conflator`, and anti-batch-poisoning isolation.
 - **Stage 4**: Full `pyxoms` async/conflated Python API + latency benchmarks.
 
 ## AI-Friendly Integration
