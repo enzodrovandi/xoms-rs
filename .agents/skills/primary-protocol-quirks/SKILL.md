@@ -27,11 +27,12 @@ Load this skill before implementing or modifying Primary/xOMS authentication, ca
 | `Md` message payload format | Support both current object format (`BI`/`OF`/`LA`) and legacy `marketData.entries[]`; track `has_bids`/`has_offers` so conflation retains omitted books and clears only on explicit `[]`. |
 | BYMA cauciones (`PESOS`/`DOLAR`) | Classify `MERV - XMEV - <PESOS\|DOLAR> - <1..=365>D` into `InstrumentKind::BymaCaucion` (`caucion::CaucionSymbol`); keep non-standard `MERV` rows as `parsed_symbol: None` so wire `Md`/`smd` never breaks. |
 | Index symbols (`DLR/SPOT`, `DOLAR/MTR`) | Subscribe `INDEX_MD_ENTRIES` (includes `IV`); fall back `last` to `IV` when `LA` is absent. |
-| `status: ERROR` missing product | Parse `<SYM>:<MKT>`, remove symbol from active batch, and resend remaining symbols without dropping the WS connection. |
+| `status: ERROR` missing product | Deduplicate `smd` products preserving order; parse `<SYM>:<MKT>`, prune ONLY if present in `requested_set` (route unrequested symbols to `ServerError`), resend remaining batch symbols without dropping WS, and clear stale queued outbound frames if a socket write fails. |
+| `WS auth & reconnect` | Fail fast on REST `AuthError::Unauthorized` (never backoff-loop invalid credentials); on WS HTTP `401` (`WsTransportError::Unauthorized`), perform a single `invalidate_if_matches` + refresh before backoff; apply bounded WS connect timeouts (`DEFAULT_WS_CONNECT_TIMEOUT`). |
 | `timestamp` field type | Parse ISO-8601 strings and numeric epochs in seconds, ms, us, or ns into UTC. |
 | Environment vs URL mismatch | Abort `REMARKET` when URLs lack `remarkets`; abort broker live profiles when URLs contain `remarkets`. |
 | `REST /auth/getToken` refresh | Cache `X-Auth-Token` for 50m on monotonic `Clock` behind an async mutex (single-flight); on `401` use `invalidate_if_matches` so stale `401`s never wipe a freshly rotated token. |
-| `REST catalog` (`/all`, `/details`) | Accept top-level arrays or `instruments`/`data`/`securities` envelopes; reject `status: "ERROR"`; skip `null`/blank entries; decode numeric fields via `RawValue` -> `Decimal` (treating `""` as `None`); keep `Instrument.parsed: Option<ParsedSymbol>` so non-standard `MERV` rows (e.g. `1D` cauciones) do not fail the catalog. |
+| `REST catalog` (`/all`, `/details`) | Accept top-level arrays or `instruments`/`data`/`securities` envelopes; reject `status: "ERROR"`; skip `null`/blank entries; decode numeric fields via `RawValue` -> `Decimal` (treating `""` as `None`); keep `Instrument.parsed: Option<ParsedSymbol>` so unrecognized `MERV` rows do not fail the catalog. |
 | `REST 429 / 5xx` retries | Use bounded retries with an injectable `Sleeper` (`FakeSleeper` advancing `FakeClock` in tests) and re-check `AuthManager::get_token()` before each retry in case the 50m TTL expired during backoff. |
 
 ## Execution Steps
