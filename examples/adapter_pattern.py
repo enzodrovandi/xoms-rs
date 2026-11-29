@@ -69,6 +69,9 @@ class PyxomsGatewayAdapter:
 
 
 def _to_host_quote(quote: pyxoms.ConflatedQuote) -> HostTopOfBook:
+    # For high-throughput hot paths, prefer keeping state in MarketDataStream / Conflator and
+    # querying on demand (or constructing lightweight dataclasses) instead of running heavy runtime
+    # validators per tick; persist InstrumentCatalog snapshots via catalog.to_json() / parse_json().
     return HostTopOfBook(
         symbol=quote.instrument.symbol,
         settlement=quote.settlement,
@@ -86,7 +89,7 @@ def main() -> None:
         pyxoms.Credentials("synth-adapter-user", "synth-adapter-pass!"),
     )
     gateway: MarketDataGateway = PyxomsGatewayAdapter(cfg)
-    assert gateway.backend_version() == "0.1.0"
+    assert gateway.backend_version() == "0.1.1"
     assert gateway.supports_order_routing() is False
 
     frame_ci = json.dumps(

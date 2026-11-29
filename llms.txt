@@ -2,7 +2,7 @@
 
 > Unofficial, independent Rust (`xoms-core`) + Python (`pyxoms`) Market Data client compatible with Primary API / xOMS endpoints. Unaffiliated with Primary S.A., A3 Mercados (Matba Rofex), or BYMA.
 
-## Current Release Status: v0.1.0 (MVP — Market Data Only)
+## Current Release Status: v0.1.1 (MVP — Market Data Only)
 
 Stages 0–4 (`xoms-core` domain, protocol, async REST client, stateful conflation, Sans-I/O WebSocket engine over `rustls`, `pyxoms` ABI3 async/conflated Python bindings, and `criterion` / Python benchmarks) are implemented. Verify exact Python signatures against `python/pyxoms/_pyxoms.pyi`.
 
@@ -11,9 +11,9 @@ Stages 0–4 (`xoms-core` domain, protocol, async REST client, stateful conflati
   - `ORDER_ROUTING_ENABLED: bool` (`false`), `core_version() -> &'static str`
   - `error::{XomsError, ConfigError, ProtocolError, AuthError, RestError, WsError}`
   - `clock::{Clock, SystemClock, FakeClock, Sleeper, SleepFuture, TokioSleeper, FakeSleeper}` (UTC `jiff::Timestamp`, monotonic `Duration`, and injectable deterministic sleeper)
-  - `config::{Environment, Credentials, AuthToken, XomsConfig}` (`https`/`wss`, URL host `remarkets` guards, redacted `SecretString`, `from_lookup`, `from_env`)
-  - `caucion::{CaucionCurrency, CaucionTerm, CaucionSymbol, CaucionCurve}` (BYMA caucion contracts `PESOS`/`DOLAR` across `1..=365` days and ordered term curves)
-  - `types::{DEFAULT_MARKET_ID, MarketId, Settlement, InstrumentKind, ParsedSymbol, BymaSettlementQuotes, ProductId, QuoteLevel, TradePrint, MdEntry, STANDARD_MD_ENTRIES, INDEX_MD_ENTRIES, is_index_symbol}`
+  - `config::{Environment, Credentials, AuthToken, XomsConfig}` (`https`/`wss`, URL host `remarkets` guards, redacted `SecretString`, fail-closed `Environment` accepting `"REMARKET"`, `"LIVE"`, or `"LIVE:<BROKER>"`, `from_lookup`, `from_env`)
+  - `caucion::{CaucionCurrency, CaucionTerm, CaucionSymbol, CaucionCurve}` (BYMA caucion contracts `PESOS`/`DOLAR`/`CABLE` across `1..=365` days and ordered term curves)
+  - `types::{DEFAULT_MARKET_ID, MarketId, Settlement, InstrumentKind, ParsedSymbol, BymaSettlementQuotes, ProductId, QuoteLevel, TradePrint, MdEntry, STANDARD_MD_ENTRIES, INDEX_MD_ENTRIES, is_index_symbol}` (`STANDARD_MD_ENTRIES` requests `BI, OF, LA, OP, CL, SE, OI, EV, NV, TV, HI, LO`; `InstrumentKind::BymaOther` covers `72hs`, `T0`, `T1`, `T2`, `CN`, `PL` without collapsing core `CI`/`24hs`/`48hs` settlements)
   - `protocol::smd::SubscribeMarketData` (`standard`, `index`, `for_symbols`, `for_products`, `for_products_with_options`, `to_json` with `type` first, `symbol` before `marketId`, and order-preserving deduplication)
   - `protocol::md::MarketDataMessage` (dual `Md` parser for object format and legacy `entries[]`, exact `Decimal`, `IV` -> `last` fallback, `parsed_symbol: Option<ParsedSymbol>`, `has_bids`/`has_offers` delta flags)
   - `protocol::timestamp::{parse_timestamp_raw, parse_timestamp_str, parse_epoch_i128}`
@@ -21,17 +21,19 @@ Stages 0–4 (`xoms-core` domain, protocol, async REST client, stateful conflati
   - `conflation::{ConflatedQuote, Conflator}` (stateful field-merging conflator preserving prior book/session fields on partial deltas, clearing books on explicit `[]`, and exposing `byma_settlements` / `caucion_curve`)
   - `rest::transport::{HttpMethod, HttpRequest, HttpResponse, HttpTransport, HttpTransportError, ReqwestTransport, build_endpoint_url}` (`rustls` + HTTPS-only, redacted headers/bodies)
   - `rest::auth::{AuthManager, TokenCache, AUTH_TOKEN_PATH, DEFAULT_TOKEN_TTL}` (`/auth/getToken`, 50m monotonic TTL, single-flight mutex)
-  - `rest::catalog::{Instrument, InstrumentCatalog, INSTRUMENTS_ALL_PATH, INSTRUMENTS_DETAILS_PATH}` (exact `Decimal` fields, UTC maturity dates, BYMA settlement separation, and `caucion_curve`)
+  - `rest::catalog::{Instrument, InstrumentCatalog, INSTRUMENTS_ALL_PATH, INSTRUMENTS_DETAILS_PATH}` (exact `Decimal` fields, UTC maturity dates, BYMA settlement separation, `caucion_curve`, and lossless `to_json()` roundtrip)
   - `rest::client::{RestClient, RetryPolicy}` (re-exports `clock::Sleeper`/`FakeSleeper`/`TokioSleeper`; 401 single refresh, 429/5xx bounded retries)
-  - `ws::{WsClient, WsControl, WsEngine, WsConfig, BackoffPolicy, DeterministicRng, WsState, WsFailureReason, WsEvent, WsCommand, WsNotification, WsStats, WsStepOutput, WsTransport, WsConnection, WsMessage, WsTransportError, TungsteniteTransport, FakeWsTransport, FakeWsConnectionScript, FakeWsStep, DEFAULT_JITTER_SEED, DEFAULT_WS_CONNECT_TIMEOUT}` (Sans-I/O state machine, `tokio-tungstenite` + `rustls` with connect timeout, cancel-safe `next_event_with_control`, per-process prod jitter seed, requested-only pruning, fail-fast auth 401, WS 401 single refresh, zero-`f64` backoff+jitter, heartbeat/idle timeouts)
+  - `ws::{WsClient, WsControl, WsEngine, WsConfig, BackoffPolicy, DeterministicRng, WsState, WsFailureReason, WsEvent, WsCommand, WsNotification, WsStats, WsStepOutput, WsTransport, WsConnection, WsMessage, WsTransportError, TungsteniteTransport, FakeWsTransport, FakeWsConnectionScript, FakeWsStep, DEFAULT_JITTER_SEED, DEFAULT_WS_CONNECT_TIMEOUT}` (Sans-I/O state machine, configurable `subscription_entries`, `tokio-tungstenite` + `rustls` with connect timeout, cancel-safe `next_event_with_control`, per-process prod jitter seed, requested-only pruning, fail-fast auth 401, WS 401 single refresh, zero-`f64` backoff+jitter, heartbeat/idle timeouts)
 - Python package `pyxoms` (`python/pyxoms/__init__.py`, `python/pyxoms/_pyxoms.pyi`, `abi3-py312`):
   - Metadata: `__version__: str`, `core_version() -> str`, `order_routing_enabled() -> bool`
   - Exceptions: `XomsError`, `ConfigError`, `ProtocolError`, `AuthError`, `RestError`, `WsError`
-  - Config & domain (all immutable/frozen): `Credentials`, `XomsConfig` (`.from_env()`), `RetryPolicy`, `WsConfig`, `ProductId`, `QuoteLevel`, `TradePrint`, `CaucionSymbol`, `ParsedSymbol`, `BymaSettlementQuotes[T]`, `CaucionCurve[T]`, `Instrument`, `InstrumentCatalog`, `ConflatedQuote`, `WsStats`, `StreamEvent`
+  - Config & domain (all immutable/frozen): `Credentials`, `XomsConfig` (`.from_env()`), `RetryPolicy`, `WsConfig` (optional `subscription_entries`), `ProductId`, `QuoteLevel`, `TradePrint`, `CaucionSymbol`, `ParsedSymbol`, `BymaSettlementQuotes[T]`, `CaucionCurve[T]`, `Instrument`, `InstrumentCatalog` (`parse_json`, `to_json`), `ConflatedQuote`, `WsStats`, `StreamEvent`
   - Conflator & async clients: `Conflator` (`ingest_json`, `ingest_json_batch` releasing the GIL, `drain_dirty`, `snapshot`, `byma_settlements`, `caucion_curve`), `MarketDataClient` (`fetch_catalog`, `fetch_instruments_all`, `fetch_instruments_details`, `stream`), `MarketDataStream` (`async with`, `async for`, `start`, `subscribe`, `subscribe_products`, `wait_dirty`, `drain_dirty`, `snapshot`, `get_quote`, `byma_settlements`, `caucion_curve`, `stats`, `pruned_products`, `drain_events`, `is_closed`, `close`)
 
-### Release Notes (v0.1.0)
-- `v0.1.x` scope is strictly Market Data only (`ORDER_ROUTING_ENABLED = false`); validated offline via Rust + Python 3.12 & 3.14 CI and manually smoke-checked against reMarkets (`REMARKET`) via opt-in local checks.
+### Release Notes (v0.1.1)
+- `v0.1.x` scope is strictly Market Data only (`ORDER_ROUTING_ENABLED = false`) and conflated by design in `Conflator` / `MarketDataStream`; lossless tick-by-tick streaming (`MarketDataMessage`) is planned for `v0.2.0`.
+- `Environment` strings are fail-closed: pass `"REMARKET"`, `"LIVE"`, or `"LIVE:<BROKER>"` (e.g. `"LIVE:ECO"`).
+- Validated offline via Rust + Python 3.12 & 3.14 CI and manually smoke-checked against reMarkets (`REMARKET`) via opt-in local checks.
 
 ## Non-Negotiable Invariants
 1. **Market Data only (`0.1.x`)**: No order submission, cancellation, replacement, or execution reports.

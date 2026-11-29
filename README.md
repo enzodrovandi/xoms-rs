@@ -49,6 +49,11 @@ uv run python examples/remarkets_smoke.py
 
 See [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) for the rationale behind the workspace split, TLS backend, and financial precision choices.
 
+### Environment Profiles & Stream Scope
+
+- **Fail-closed `Environment` profiles**: `XomsConfig` / `XOMS_ENV` accepts only `"REMARKET"`, `"LIVE"`, or `"LIVE:<BROKER>"` (e.g. `"LIVE:ECO"`). Unprefixed broker names (such as `"ECO"`) are rejected so mistyped configs never route silently to live endpoints.
+- **Conflated stream (`0.1.x`)**: `Conflator` and `MarketDataStream` conflate deltas per instrument in Rust outside the Python GIL for low jitter and heap pressure; lossless tick-by-tick streaming (`MarketDataMessage`) is planned for `v0.2.0`.
+
 ## Roadmap
 
 - **Stage 0 (Done)**: OSS governance, dual license, `cargo-deny`, CI parity (`scripts/ci-local.sh`), workspace skeleton, and AI integration layer.

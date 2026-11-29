@@ -49,6 +49,11 @@ uv run python examples/remarkets_smoke.py
 
 Consultar [ADR 0001](docs/adr/0001-mvp-scope-and-stack.md) para el detalle técnico de las decisiones de diseño.
 
+### Perfiles de entorno y alcance de streaming
+
+- **Perfiles `Environment` (*fail-closed*)**: `XomsConfig` / `XOMS_ENV` solo acepta `"REMARKET"`, `"LIVE"` o `"LIVE:<BROKER>"` (por ejemplo `"LIVE:ECO"`). Nombres sin prefijo como `"ECO"` se rechazan para evitar envíos accidentales a entornos productivos por un error de tipeo.
+- **Stream conflacionado (`0.1.x`)**: `Conflator` y `MarketDataStream` conflacionan deltas por instrumento en Rust fuera del GIL para minimizar jitter y presión de heap; el streaming sin pérdida tick-a-tick (`MarketDataMessage`) está planificado para `v0.2.0`.
+
 ## Hoja de ruta (MVP)
 
 - **Etapa 0 (Completada)**: Base OSS, doble licencia, `cargo-deny`, CI local/remota, esqueleto del workspace y capa AI-friendly.

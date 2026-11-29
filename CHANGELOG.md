@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-29
+
+### Added
+- `CaucionCurrency::Cable` (`"CABLE"`, `iso_code == "USD"`) separated from `Dolar` in `caucion` parsing, curves, and `pyxoms`.
+- `InstrumentKind::BymaOther` supporting additional recognized BYMA settlement/modality suffixes (`72hs`, `T0`, `T1`, `T2`, `CN`, `PL`) in `ParsedSymbol::parse` while preserving strict `CI`/`24hs`/`48hs` separation in `BymaSettlementQuotes` and rejecting malformed tenors.
+- Optional `WsConfig.subscription_entries` in `xoms-core` and `pyxoms` (`tuple[str, ...] | None`) so callers can override standard `smd` entry codes.
+- Lossless `InstrumentCatalog::to_json()` (`InstrumentCatalog.to_json()` in Python, releasing the GIL) for disk caching and roundtrip via `InstrumentCatalog.parse_json(...)`.
+
+### Changed
+- Extended `STANDARD_MD_ENTRIES` from 8 to 12 codes (`BI, OF, LA, OP, CL, SE, OI, EV, NV, TV, HI, LO`) to match the full set of fields already decoded by `MarketDataMessage` and `Conflator`.
+- Improved `ConfigError::InvalidEnvironment` error message to explicitly state accepted formats (`'REMARKET'`, `'LIVE'`, or `'LIVE:<BROKER>'`, e.g. `'LIVE:ECO'`) without relaxing fail-closed environment validation.
+- Clarified `Environment` profiles, `v0.1.x` conflated stream scope (`v0.2.0` planned for lossless tick streaming), and FFI hot-path/caching guidance across `README.md`, `README.es.md`, `.env.example`, `llms.txt`, `examples/adapter_pattern.py`, and `skills/xoms-integration/SKILL.md`.
+
 ## [0.1.0] - 2026-11-29
 
 ### Added
@@ -43,5 +56,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pure `rustls` TLS (`openssl-sys` banned via `deny.toml`), HTTPS-only REST with redirects disabled, and `wss://`-only WebSockets with bounded connect timeouts.
 - Environment host guards isolating `REMARKET` from live endpoints, redacted `SecretString` credentials/tokens, and `#![forbid(unsafe_code)]` across workspace crates.
 
-[Unreleased]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/enzodrovandi/xoms-rs/releases/tag/v0.1.0

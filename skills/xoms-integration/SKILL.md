@@ -17,6 +17,9 @@ Load this skill when integrating `xoms-rs` (Rust) or `pyxoms` (Python) into a do
 - Keep `v0.1.x` strictly **Market Data only**; never expect or wrap order-routing methods until an explicit later release enables them.
 - Preserve `Decimal` precision across the boundary; never cast quotes to `float` inside pricing, sizing, or risk logic.
 - Test host integration offline using synthetic data and fake adapters; never embed real credentials, `.env` values, or exchange market data in host fixtures.
+- Preserve fail-closed `Environment` names (`"REMARKET"`, `"LIVE"`, or `"LIVE:<BROKER>"` such as `"LIVE:ECO"`).
+- Keep hot market-data state inside `Conflator` / `MarketDataStream` (`get_quote`, `byma_settlements`, `caucion_curve`) and avoid re-validating frozen Rust objects through heavy runtime schema validators on every tick; cache catalogs on disk via `InstrumentCatalog.to_json()` and `InstrumentCatalog.parse_json(...)`.
+- Treat `v0.1.x` streams as **conflated** latest-state views (ideal for watchlists, UI, and quoting; lossless tick recording is planned for `v0.2.0`).
 
 ## Decision Gates
 

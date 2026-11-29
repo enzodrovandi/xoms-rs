@@ -1,6 +1,6 @@
 [project]
 name = "pyxoms"
-version = "0.1.0"
+version = "0.1.1"
 description = "Unofficial Rust-powered Python market data client compatible with Primary API / xOMS."
 readme = "README.md"
 requires-python = ">=3.12"
