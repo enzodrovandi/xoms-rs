@@ -494,3 +494,56 @@ def test_journal_iterator_keeps_waiting_when_another_reader_drains_first() -> No
         hold.release()
 
     asyncio.run(run())
+
+
+def test_wait_journal_keeps_waiting_when_another_reader_drains_first() -> None:
+    async def run() -> None:
+        for timeout_ms in (None, 400):
+            hold = _testing.SyntheticGate()
+            stream = _journal_stream([_last("1.00"), _last("2.00")], 16, hold=hold)
+            async with stream:
+                for _ in range(400):
+                    if stream.journal_len == 3:
+                        break
+                    await asyncio.sleep(0.005)
+                started = time.monotonic()
+                task = asyncio.ensure_future(stream.wait_journal(timeout_ms=timeout_ms))
+                await asyncio.sleep(0)
+                time.sleep(0.05)  # readiness resolves on Tokio while the loop is blocked
+                assert len(stream.drain_journal()) == 3
+                await asyncio.sleep(0.05)
+                # Not an empty batch on a live stream: keep waiting (until the deadline, if any).
+                assert not task.done(), timeout_ms
+                if timeout_ms is None:
+                    await stream.close()
+                assert await asyncio.wait_for(task, 5) == []
+                if timeout_ms is not None:
+                    assert time.monotonic() - started >= 0.3
+            hold.release()
+
+    asyncio.run(run())
+
+
+def test_cancelled_wait_dirty_keeps_the_dirty_flag() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        stream = _testing.create_synthetic_stream(
+            [_last("1.00"), _frame("SYNB", {"LA": {"price": "2.00", "size": "1"}})],
+            symbols=["SYNA", "SYNB"],
+            hold_open_gate=hold,
+        )
+        async with stream:
+            for _ in range(400):
+                if stream.stats().md_frames_processed == 2:
+                    break
+                await asyncio.sleep(0.005)
+            task = asyncio.create_task(stream.wait_dirty())
+            await asyncio.sleep(0)
+            time.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert sorted(q.instrument.symbol for q in stream.drain_dirty()) == ["SYNA", "SYNB"]
+            hold.release()
+
+    asyncio.run(run())

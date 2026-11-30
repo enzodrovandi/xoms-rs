@@ -41,8 +41,8 @@ fn drive_lazy_fn(py: Python<'_>) -> PyResult<&Py<PyAny>> {
     })
 }
 
-/// Returns a coroutine that awaits `make_ready()` and then calls `then()` on the event loop thread,
-/// repeating both while `then()` returns `None` (ready, but another reader took the data first).
+/// Returns a coroutine that awaits `make_ready()` and passes its result to `then(ready)` on the
+/// event loop thread, repeating both while `then` returns `None` (another reader took the data).
 ///
 /// A cancellation can only land on the `await`, never between `then()` producing its result and
 /// the caller receiving it, so a destructive read inside `then()` cannot lose data on cancel.
@@ -55,7 +55,7 @@ pub(crate) fn await_then(
 ) -> PyResult<Py<PyAny>> {
     let func = WAIT_THEN_FN.get_or_try_init(py, || {
         let code =
-            c"async def _await_then(make_ready, then):\n    while True:\n        await make_ready()\n        result = then()\n        if result is not None:\n            return result\n";
+            c"async def _await_then(make_ready, then):\n    while True:\n        result = then(await make_ready())\n        if result is not None:\n            return result\n";
         let bridge = PyModule::from_code(
             py,
             code,

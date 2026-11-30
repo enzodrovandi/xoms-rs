@@ -369,13 +369,14 @@ impl MarketDataStream {
     #[pyo3(signature = (timeout_ms=None))]
     fn wait_dirty(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<Py<PyAny>> {
         conflated_only(&self.shared, "wait_dirty()")?;
-        let shared = Arc::clone(&self.shared);
-        let version_rx = self.version_tx.subscribe();
         let timeout = timeout_ms.map(Duration::from_millis);
-        spawn_lazy_coro(
+        cancel_safe_read(
             py,
-            async move { wait_dirty_impl(&shared, version_rx, timeout).await },
-            quotes_to_py,
+            &self.shared,
+            &self.version_tx,
+            ReadKind::Dirty,
+            timeout,
+            false,
         )
     }
 
@@ -399,7 +400,9 @@ impl MarketDataStream {
     fn drain_journal(&self, py: Python<'_>, max_entries: i64) -> PyResult<Py<PyAny>> {
         journal_only(&self.shared, "drain_journal()")?;
         let max = positive_count("max_entries", max_entries)?;
-        drain_journal_now(py, &self.shared, max, false)
+        let entries = try_take(&self.shared, &|state| take_journal_or_terminal(state, max))
+            .unwrap_or(Ok(Vec::new()))?;
+        entries_to_py(py, entries)
     }
 
     #[pyo3(signature = (timeout_ms=None, max_entries=DEFAULT_MAX_ENTRIES))]
@@ -412,7 +415,14 @@ impl MarketDataStream {
         journal_only(&self.shared, "wait_journal()")?;
         let max = positive_count("max_entries", max_entries)?;
         let timeout = timeout_ms.map(Duration::from_millis);
-        journal_read_coro(py, &self.shared, &self.version_tx, timeout, max, false)
+        cancel_safe_read(
+            py,
+            &self.shared,
+            &self.version_tx,
+            ReadKind::Journal(max),
+            timeout,
+            false,
+        )
     }
 
     #[pyo3(signature = (max_entries=DEFAULT_MAX_ENTRIES))]
@@ -595,18 +605,13 @@ impl MarketDataStream {
 
     fn __anext__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         conflated_only(&self.shared, "async iteration over the stream")?;
-        let shared = Arc::clone(&self.shared);
-        let version_rx = self.version_tx.subscribe();
-        spawn_lazy_coro(
+        cancel_safe_read(
             py,
-            async move {
-                let batch = wait_dirty_impl(&shared, version_rx, None).await?;
-                if batch.is_empty() {
-                    return Err(PyStopAsyncIteration::new_err(()));
-                }
-                Ok(batch)
-            },
-            quotes_to_py,
+            &self.shared,
+            &self.version_tx,
+            ReadKind::Dirty,
+            None,
+            true,
         )
     }
 
@@ -648,114 +653,152 @@ impl JournalIterator {
     }
 
     fn __anext__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        journal_read_coro(
+        cancel_safe_read(
             py,
             &self.shared,
             &self.version_tx,
+            ReadKind::Journal(self.max_entries),
             None,
-            self.max_entries,
             true,
         )
     }
 }
 
-/// Destructive journal read invoked on the event loop thread after readiness was awaited.
-#[pyclass(frozen, module = "pyxoms")]
-struct JournalDrain {
-    shared: Arc<RwLock<SharedStreamState>>,
-    max_entries: NonZeroUsize,
-    stop_when_empty: bool,
+/// Which destructive read a cancel-safe wait performs once it is ready.
+#[derive(Clone, Copy)]
+enum ReadKind {
+    Dirty,
+    Journal(NonZeroUsize),
 }
 
-#[pymethods]
-impl JournalDrain {
-    fn __call__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        drain_journal_now(py, &self.shared, self.max_entries, self.stop_when_empty)
+impl ReadKind {
+    /// Non-draining readiness: data to read, a fatal error, or a closed stream.
+    fn is_ready(self, state: &SharedStreamState) -> bool {
+        let pending = match (self, &state.delivery) {
+            (Self::Dirty, Delivery::Conflated(conflator)) => conflator.dirty_count() > 0,
+            (Self::Journal(_), Delivery::Journal(journal)) => !journal.is_empty(),
+            _ => false,
+        };
+        pending || state.fatal_error.is_some() || state.closed
     }
 }
 
-/// Drains up to `max` entries following the ADR 0003 read semantics.
+/// Readiness half of a cancel-safe read, created only when the read actually starts.
 ///
-/// For the iterator (`stop_when_empty`), an empty journal on a live stream returns `None` so the
-/// await-then bridge waits again instead of ending iteration; only a clean close stops it.
-fn drain_journal_now(
-    py: Python<'_>,
-    shared: &RwLock<SharedStreamState>,
-    max: NonZeroUsize,
-    stop_when_empty: bool,
-) -> PyResult<Py<PyAny>> {
-    match try_take(shared, &|state| take_journal_or_terminal(state, max)) {
-        None if stop_when_empty => Ok(py.None()),
-        None => entries_to_py(py, Vec::new()),
-        Some(entries) => {
-            let entries = entries?;
-            if stop_when_empty && entries.is_empty() {
-                return Err(PyStopAsyncIteration::new_err(()));
-            }
-            entries_to_py(py, entries)
-        }
-    }
-}
-
-/// Factory for the non-draining readiness wait, created only when the read actually starts.
+/// Resolves to `True` when ready or `False` once the read's deadline has passed. The deadline is
+/// fixed on the first call, so retries keep honoring the caller's `timeout_ms`.
 #[pyclass(frozen, module = "pyxoms")]
-struct JournalReady {
+struct ReadyWait {
     shared: Arc<RwLock<SharedStreamState>>,
     version_tx: Arc<watch::Sender<u64>>,
+    kind: ReadKind,
     timeout: Option<Duration>,
+    deadline: Mutex<Option<Instant>>,
 }
 
 #[pymethods]
-impl JournalReady {
+impl ReadyWait {
     fn __call__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        // An unrepresentable deadline (huge timeout) means "no deadline".
+        let deadline = self.timeout.and_then(|timeout| {
+            let mut slot = self
+                .deadline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Instant::now().checked_add(timeout);
+            }
+            *slot
+        });
         let shared = Arc::clone(&self.shared);
         let version_rx = self.version_tx.subscribe();
-        let timeout = self.timeout;
+        let kind = self.kind;
         spawn_lazy_coro(
             py,
-            async move {
-                wait_for(&shared, version_rx, timeout, journal_ready)
-                    .await
-                    .map(|_| ())
-            },
-            |py, ()| Ok(py.None()),
+            async move { Ok(wait_ready(&shared, version_rx, kind, deadline).await) },
+            |py, ready| Ok(ready.into_pyobject(py)?.to_owned().into_any().unbind()),
         )
     }
 }
 
-/// Builds a cancel-safe journal read: Tokio only waits until entries or a terminal state exist,
-/// and the destructive drain runs on the event loop thread in the same step that returns it.
-fn journal_read_coro(
+/// Destructive half of a cancel-safe read, run on the event loop thread in the same step that
+/// returns its result. Returns `None` to make the bridge wait again when another reader took the
+/// data between readiness and this drain.
+#[pyclass(frozen, module = "pyxoms")]
+struct ReadDrain {
+    shared: Arc<RwLock<SharedStreamState>>,
+    kind: ReadKind,
+    stop_when_empty: bool,
+}
+
+#[pymethods]
+impl ReadDrain {
+    fn __call__(&self, py: Python<'_>, ready: bool) -> PyResult<Py<PyAny>> {
+        match (self.kind, ready) {
+            (ReadKind::Dirty, false) => quotes_to_py(py, Vec::new()),
+            (ReadKind::Journal(_), false) => entries_to_py(py, Vec::new()),
+            (ReadKind::Dirty, true) => self.finish(
+                py,
+                try_take(&self.shared, &take_dirty_or_terminal),
+                quotes_to_py,
+            ),
+            (ReadKind::Journal(max), true) => self.finish(
+                py,
+                try_take(&self.shared, &|state| take_journal_or_terminal(state, max)),
+                entries_to_py,
+            ),
+        }
+    }
+}
+
+impl ReadDrain {
+    fn finish<T>(
+        &self,
+        py: Python<'_>,
+        taken: Option<Result<Vec<T>, PyErr>>,
+        convert: fn(Python<'_>, Vec<T>) -> PyResult<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let Some(batch) = taken else {
+            return Ok(py.None());
+        };
+        let batch = batch?;
+        if self.stop_when_empty && batch.is_empty() {
+            return Err(PyStopAsyncIteration::new_err(()));
+        }
+        convert(py, batch)
+    }
+}
+
+/// Builds a cancel-safe async read: Tokio only waits for readiness, and the destructive drain runs
+/// on the event loop thread in the same step that returns the batch, so cancelling the caller
+/// (or an `asyncio.wait_for` timeout) never discards data.
+fn cancel_safe_read(
     py: Python<'_>,
     shared: &Arc<RwLock<SharedStreamState>>,
     version_tx: &Arc<watch::Sender<u64>>,
+    kind: ReadKind,
     timeout: Option<Duration>,
-    max_entries: NonZeroUsize,
     stop_when_empty: bool,
 ) -> PyResult<Py<PyAny>> {
     let ready = Py::new(
         py,
-        JournalReady {
+        ReadyWait {
             shared: Arc::clone(shared),
             version_tx: Arc::clone(version_tx),
+            kind,
             timeout,
+            deadline: Mutex::new(None),
         },
     )?;
     let drain = Py::new(
         py,
-        JournalDrain {
+        ReadDrain {
             shared: Arc::clone(shared),
-            max_entries,
+            kind,
             stop_when_empty,
         },
     )?;
     await_then(py, ready.into_any(), drain.into_any())
-}
-
-/// Readiness check that never drains: pending entries, a fatal error, or a closed stream.
-fn journal_ready(state: &mut SharedStreamState) -> Option<Result<Vec<()>, CoreWsError>> {
-    let pending = state.delivery.journal().is_some_and(|j| !j.is_empty());
-    (pending || state.fatal_error.is_some() || state.closed).then(|| Ok(Vec::new()))
 }
 
 fn quotes_to_py(py: Python<'_>, quotes: Vec<CoreConflatedQuote>) -> PyResult<Py<PyAny>> {
@@ -1148,41 +1191,39 @@ fn try_take<T>(
     taken.map(|result| result.map_err(ws_err))
 }
 
-async fn wait_dirty_impl(
-    shared: &Arc<RwLock<SharedStreamState>>,
-    version_rx: watch::Receiver<u64>,
-    timeout: Option<Duration>,
-) -> Result<Vec<CoreConflatedQuote>, PyErr> {
-    wait_for(shared, version_rx, timeout, take_dirty_or_terminal).await
-}
-
-async fn wait_for<T>(
-    shared: &Arc<RwLock<SharedStreamState>>,
+/// Waits under a read lock until `kind` is ready; returns `false` once `deadline` has passed.
+async fn wait_ready(
+    shared: &RwLock<SharedStreamState>,
     mut version_rx: watch::Receiver<u64>,
-    timeout: Option<Duration>,
-    take: impl Fn(&mut SharedStreamState) -> Option<Result<Vec<T>, CoreWsError>>,
-) -> Result<Vec<T>, PyErr> {
-    let start = Instant::now();
+    kind: ReadKind,
+    deadline: Option<Instant>,
+) -> bool {
+    let ready_now = || {
+        kind.is_ready(
+            &shared
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    };
     loop {
-        if let Some(result) = try_take(shared, &take) {
-            return result;
+        if ready_now() {
+            return true;
         }
-
-        if let Some(limit) = timeout {
-            let Some(remaining) = limit.checked_sub(start.elapsed()) else {
-                return Ok(Vec::new());
-            };
-            if remaining.is_zero() {
-                return Ok(Vec::new());
+        let changed = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                match tokio::time::timeout(remaining, version_rx.changed()).await {
+                    Ok(changed) => changed,
+                    Err(_) => return false,
+                }
             }
-            if tokio::time::timeout(remaining, version_rx.changed())
-                .await
-                .is_err()
-            {
-                return Ok(Vec::new());
-            }
-        } else if version_rx.changed().await.is_err() {
-            return try_take(shared, &take).unwrap_or(Ok(Vec::new()));
+            None => version_rx.changed().await,
+        };
+        if changed.is_err() {
+            return ready_now();
         }
     }
 }

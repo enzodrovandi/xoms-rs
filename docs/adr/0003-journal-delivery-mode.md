@@ -102,7 +102,7 @@ New errors:
   | Empty + clean `close()` | `drain_journal` / `wait_journal` return `[]`; `stream.journal()` raises `StopAsyncIteration` |
 
   Unlike today's `drain_dirty()`, the synchronous `drain_journal()` **does** surface the fatal error, so an overflow is never missed by a polling consumer.
-- **Cancel safety**: `wait_journal()` and `stream.journal()` never drain on the Tokio side. Tokio only waits until entries or a terminal state exist; the destructive drain runs on the event loop thread in the same step that returns the batch. A cancelled task or an `asyncio.wait_for` timeout therefore leaves every entry in the journal for the next read.
+- **Cancel safety**: no async read drains on the Tokio side (`wait_journal()`, `stream.journal()`, and, for conflated streams, `wait_dirty()` and `async for batch in stream`). Tokio only waits, under a read lock, until data or a terminal state exist; the destructive drain runs on the event loop thread in the same step that returns the batch. A cancelled task or an `asyncio.wait_for` timeout therefore leaves every entry (or dirty flag) for the next read. If another reader takes the data between the wait and the drain, the read waits again instead of returning an empty batch on a live stream, and a `timeout_ms` keeps its original deadline.
 - Python types are a tagged union, so `isinstance` / `match` narrow cleanly under `mypy --strict` without optional fields:
   - `MarketDataEntry` (`sequence`, `received_at`, `delta: MarketDataDelta`, `state: ConflatedQuote`)
   - `SessionBoundary` (`sequence`, `at`, `kind: Literal["connected", "disconnected"]`)
