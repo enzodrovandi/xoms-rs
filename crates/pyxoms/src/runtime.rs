@@ -41,13 +41,20 @@ fn drive_lazy_fn(py: Python<'_>) -> PyResult<&Py<PyAny>> {
     })
 }
 
-/// Returns a coroutine that awaits `ready` and then calls `then()` on the event loop thread.
+/// Returns a coroutine that awaits `make_ready()` and then calls `then()` on the event loop thread.
 ///
 /// A cancellation can only land on the `await`, never between `then()` producing its result and
 /// the caller receiving it, so a destructive read inside `then()` cannot lose data on cancel.
-pub(crate) fn await_then(py: Python<'_>, ready: Py<PyAny>, then: Py<PyAny>) -> PyResult<Py<PyAny>> {
+/// `make_ready` is a factory so no inner coroutine exists when the outer one is cancelled before
+/// it starts (which would otherwise emit a "never awaited" `RuntimeWarning`).
+pub(crate) fn await_then(
+    py: Python<'_>,
+    make_ready: Py<PyAny>,
+    then: Py<PyAny>,
+) -> PyResult<Py<PyAny>> {
     let func = WAIT_THEN_FN.get_or_try_init(py, || {
-        let code = c"async def _await_then(ready, then):\n    await ready\n    return then()\n";
+        let code =
+            c"async def _await_then(make_ready, then):\n    await make_ready()\n    return then()\n";
         let bridge = PyModule::from_code(
             py,
             code,
@@ -56,7 +63,7 @@ pub(crate) fn await_then(py: Python<'_>, ready: Py<PyAny>, then: Py<PyAny>) -> P
         )?;
         Ok::<_, PyErr>(bridge.getattr("_await_then")?.unbind())
     })?;
-    Ok(func.bind(py).call1((ready, then))?.unbind())
+    Ok(func.bind(py).call1((make_ready, then))?.unbind())
 }
 
 fn resolve_future_fn(py: Python<'_>) -> PyResult<&Py<PyAny>> {

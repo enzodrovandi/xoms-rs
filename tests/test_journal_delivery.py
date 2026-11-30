@@ -428,3 +428,39 @@ def test_subscribe_after_overflow_does_not_deadlock_with_concurrent_drain() -> N
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+def test_journal_read_cancelled_before_start_emits_no_runtime_warning() -> None:
+    script = textwrap.dedent(
+        """
+        import asyncio, gc, warnings
+        from pyxoms import DeliveryMode
+        from pyxoms._pyxoms import _testing
+
+        warnings.simplefilter("error")
+
+        async def main():
+            hold = _testing.SyntheticGate()
+            stream = _testing.create_synthetic_stream(
+                [], symbols=["SYNA"], hold_open_gate=hold, delivery=DeliveryMode.journal(4))
+            async with stream:
+                for make in (lambda: stream.wait_journal(), lambda: stream.journal().__anext__()):
+                    task = asyncio.ensure_future(make())
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                hold.release()
+            gc.collect()
+
+        asyncio.run(main())
+        print("ok")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-W", "error", "-c", script], capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    assert "never awaited" not in result.stderr
+    assert result.stdout.strip() == "ok"

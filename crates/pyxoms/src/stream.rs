@@ -689,26 +689,49 @@ fn drain_journal_now(
     entries_to_py(py, entries)
 }
 
+/// Factory for the non-draining readiness wait, created only when the read actually starts.
+#[pyclass(frozen, module = "pyxoms")]
+struct JournalReady {
+    shared: Arc<RwLock<SharedStreamState>>,
+    version_tx: Arc<watch::Sender<u64>>,
+    timeout: Option<Duration>,
+}
+
+#[pymethods]
+impl JournalReady {
+    fn __call__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let shared = Arc::clone(&self.shared);
+        let version_rx = self.version_tx.subscribe();
+        let timeout = self.timeout;
+        spawn_lazy_coro(
+            py,
+            async move {
+                wait_for(&shared, version_rx, timeout, journal_ready)
+                    .await
+                    .map(|_| ())
+            },
+            |py, ()| Ok(py.None()),
+        )
+    }
+}
+
 /// Builds a cancel-safe journal read: Tokio only waits until entries or a terminal state exist,
 /// and the destructive drain runs on the event loop thread in the same step that returns it.
 fn journal_read_coro(
     py: Python<'_>,
     shared: &Arc<RwLock<SharedStreamState>>,
-    version_tx: &watch::Sender<u64>,
+    version_tx: &Arc<watch::Sender<u64>>,
     timeout: Option<Duration>,
     max_entries: NonZeroUsize,
     stop_when_empty: bool,
 ) -> PyResult<Py<PyAny>> {
-    let wait_shared = Arc::clone(shared);
-    let version_rx = version_tx.subscribe();
-    let ready = spawn_lazy_coro(
+    let ready = Py::new(
         py,
-        async move {
-            wait_for(&wait_shared, version_rx, timeout, journal_ready)
-                .await
-                .map(|_| ())
+        JournalReady {
+            shared: Arc::clone(shared),
+            version_tx: Arc::clone(version_tx),
+            timeout,
         },
-        |py, ()| Ok(py.None()),
     )?;
     let drain = Py::new(
         py,
@@ -718,7 +741,7 @@ fn journal_read_coro(
             stop_when_empty,
         },
     )?;
-    await_then(py, ready, drain.into_any())
+    await_then(py, ready.into_any(), drain.into_any())
 }
 
 /// Readiness check that never drains: pending entries, a fatal error, or a closed stream.
