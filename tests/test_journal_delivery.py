@@ -9,6 +9,7 @@ import sys
 import textwrap
 import threading
 import time
+from collections.abc import Awaitable
 from datetime import UTC
 from decimal import Decimal
 
@@ -544,6 +545,74 @@ def test_cancelled_wait_dirty_keeps_the_dirty_flag() -> None:
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert sorted(q.instrument.symbol for q in stream.drain_dirty()) == ["SYNA", "SYNB"]
+            hold.release()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reader", ["wait_dirty", "anext", "wait_journal", "journal_iter"])
+def test_cancel_during_retry_never_loses_the_next_update(reader: str) -> None:
+    """A read that lost a race and is cancelled during its second wait leaves the data intact."""
+
+    async def run() -> None:
+        journal = reader in ("wait_journal", "journal_iter")
+        frames_gate = _testing.SyntheticGate()
+        hold = _testing.SyntheticGate()
+        stream = _testing.create_synthetic_stream(
+            [_last("1.00")],
+            symbols=["SYNA", "SYNB"],
+            ws_config=WsConfig(initial_backoff_ms=300, max_backoff_ms=300, jitter_ratio_pct=0),
+            wait_gate_before_frames=frames_gate,
+            hold_open_gate=hold,
+            reconnect_frames=[_frame("SYNB", {"LA": {"price": "2.00", "size": "1"}})],
+            delivery=DeliveryMode.journal(64) if journal else None,
+        )
+
+        def read() -> Awaitable[object]:
+            if reader == "wait_dirty":
+                return stream.wait_dirty()
+            if reader == "anext":
+                return stream.__anext__()
+            if reader == "wait_journal":
+                return stream.wait_journal()
+            return stream.journal().__anext__()
+
+        async with stream:
+            if journal:
+                for _ in range(400):
+                    if stream.journal_len:
+                        break
+                    await asyncio.sleep(0.005)
+                stream.drain_journal()  # connected boundary
+            first = asyncio.ensure_future(read())
+            second = asyncio.ensure_future(read())
+            await asyncio.sleep(0.02)
+            frames_gate.release()
+            done, pending = await asyncio.wait(
+                {first, second}, timeout=3, return_when=asyncio.FIRST_COMPLETED
+            )
+            assert len(done) == 1 and len(pending) == 1
+            loser = pending.pop()
+            await asyncio.sleep(0.05)
+            assert not loser.done()  # it lost the race and is waiting again
+            # Block the loop until the reconnect delivers SYNB, so the loser's second readiness
+            # resolves on Tokio, then cancel it before its drain step can run.
+            deadline = time.monotonic() + 3
+            while stream.stats().md_frames_processed < 2 and time.monotonic() < deadline:
+                time.sleep(0.002)
+            time.sleep(0.05)
+            loser.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await loser
+            if journal:
+                symbols = [
+                    e.state.instrument.symbol
+                    for e in stream.drain_journal()
+                    if isinstance(e, MarketDataEntry)
+                ]
+            else:
+                symbols = [q.instrument.symbol for q in stream.drain_dirty()]
+            assert "SYNB" in symbols
             hold.release()
 
     asyncio.run(run())
