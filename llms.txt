@@ -4,7 +4,7 @@
 
 ## Current Release Status: v0.1.3 (MVP — Market Data Only)
 
-Stages 0–4 (`xoms-core` domain, protocol, async REST client, stateful conflation, Sans-I/O WebSocket engine over `rustls`, `pyxoms` ABI3 async/conflated Python bindings, and `criterion` / Python benchmarks) are implemented. Verify exact Python signatures against `python/pyxoms/_pyxoms.pyi`.
+Stages 0–5 (`xoms-core` domain, protocol, async REST client, stateful conflation, Sans-I/O WebSocket engine over `rustls`, `pyxoms` ABI3 async/conflated Python bindings, `criterion` / Python benchmarks, and opt-in journal delivery) are implemented. Verify exact Python signatures against `python/pyxoms/_pyxoms.pyi`.
 
 ### Implemented Public Surface (Current)
 - Rust crate `xoms_core` (`crates/xoms-core/src/`):
@@ -18,6 +18,7 @@ Stages 0–4 (`xoms-core` domain, protocol, async REST client, stateful conflati
   - `protocol::md::MarketDataMessage` (dual `Md` parser for object format and legacy `entries[]`, exact `Decimal`, `IV` -> `last` fallback, `parsed_symbol: Option<ParsedSymbol>`, `has_bids`/`has_offers` delta flags)
   - `protocol::timestamp::{parse_timestamp_raw, parse_timestamp_str, parse_epoch_i128}`
   - `protocol::error_frame::{InboundFrame, ProtocolErrorFrame, parse_inbound_frame, parse_missing_product}`
+  - `journal::{DeliveryMode, Journal, JournalEntry, MarketDataEntry, SessionBoundary, SessionBoundaryKind}` (opt-in bounded, lossless, ordered journal composing `Conflator`; fails fast with `error::JournalOverflow` / `WsError::JournalOverflow` and stays poisoned; `WsClient::now_utc()` stamps entries with the injected clock)
   - `conflation::{ConflatedQuote, Conflator}` (stateful field-merging conflator preserving prior book/session fields on partial deltas, clearing books on explicit `[]`, and exposing `byma_settlements` / `caucion_curve`)
   - `rest::transport::{HttpMethod, HttpRequest, HttpResponse, HttpTransport, HttpTransportError, ReqwestTransport, build_endpoint_url, DEFAULT_MAX_RESPONSE_BODY_BYTES}` (`rustls` + HTTPS-only, 32 MiB bounded body, redacted headers/bodies)
   - `rest::auth::{AuthManager, TokenCache, AUTH_TOKEN_PATH, DEFAULT_TOKEN_TTL}` (`/auth/getToken`, 50m monotonic TTL, single-flight mutex)
@@ -27,17 +28,17 @@ Stages 0–4 (`xoms-core` domain, protocol, async REST client, stateful conflati
 - Python package `pyxoms` (`python/pyxoms/__init__.py`, `python/pyxoms/_pyxoms.pyi`, `abi3-py312`):
   - Metadata: `__version__: str`, `core_version() -> str`, `order_routing_enabled() -> bool`
   - Exceptions: `XomsError`, `ConfigError`, `ProtocolError`, `AuthError` (`status`), `RestError` (`status`, `retry_after_secs`, `path`), `WsError` (`attempts`)
-  - Config & domain (all immutable/frozen): `Credentials`, `XomsConfig` (`.from_env()`), `RetryPolicy`, `WsConfig` (optional `subscription_entries`), `ProductId`, `QuoteLevel`, `TradePrint`, `CaucionSymbol`, `ParsedSymbol`, `BymaSettlementQuotes[T]`, `CaucionCurve[T]`, `Instrument`, `InstrumentCatalog` (`parse_json`, `to_json`, `skipped_count`), `ConflatedQuote`, `WsStats`, `StreamEvent`
-  - Conflator & async clients: `Conflator` (`ingest_json`, `ingest_json_batch` releasing the GIL, `drain_dirty`, `snapshot`, `byma_settlements`, `caucion_curve`), `MarketDataClient` (`fetch_catalog`, `fetch_instruments_all`, `fetch_instruments_details`, `stream`), `MarketDataStream` (`async with`, `async for`, `start(timeout_ms=None)`, `subscribe`, `subscribe_products`, `wait_dirty`, `drain_dirty`, `snapshot`, `get_quote`, `byma_settlements`, `caucion_curve`, `stats`, `pruned_products`, `drain_events`, `dropped_events`, `is_closed`, `close`)
+  - Config & domain (all immutable/frozen): `Credentials`, `XomsConfig` (`.from_env()`), `RetryPolicy`, `WsConfig` (optional `subscription_entries`), `ProductId`, `QuoteLevel`, `TradePrint`, `CaucionSymbol`, `ParsedSymbol`, `BymaSettlementQuotes[T]`, `CaucionCurve[T]`, `Instrument`, `InstrumentCatalog` (`parse_json`, `to_json`, `skipped_count`), `ConflatedQuote`, `WsStats`, `StreamEvent`, `DeliveryMode` (`conflated()`, `journal(capacity)`), `MarketDataDelta`, `MarketDataEntry`, `SessionBoundary`, `JournalEntry` (type alias), `JournalOverflowError` (`capacity`, `last_accepted_sequence`, `product`)
+  - Conflator & async clients: `Conflator` (`ingest_json`, `ingest_json_batch` releasing the GIL, `drain_dirty`, `snapshot`, `byma_settlements`, `caucion_curve`), `MarketDataClient` (`fetch_catalog`, `fetch_instruments_all`, `fetch_instruments_details`, `stream`), `MarketDataStream` (`async with`, `async for`, `start(timeout_ms=None)`, `subscribe`, `subscribe_products`, `wait_dirty`, `drain_dirty`, `snapshot`, `get_quote`, `byma_settlements`, `caucion_curve`, `stats`, `pruned_products`, `drain_events`, `dropped_events`, `is_closed`, `close`; journal mode: `stream(..., delivery=DeliveryMode.journal(n))`, `wait_journal`, `drain_journal`, `journal()`, `journal_len`, `journal_high_watermark`)
 
 ### Release Notes (v0.1.3)
-- `v0.1.x` scope is strictly Market Data only (`ORDER_ROUTING_ENABLED = false`) and conflated by design in `Conflator` / `MarketDataStream`; lossless tick-by-tick streaming (`MarketDataMessage`) is planned for `v0.2.0`.
+- Scope is strictly Market Data only (`ORDER_ROUTING_ENABLED = false`) until an explicit order-routing ADR. Streams are conflated by default; the unreleased `v0.2.0` adds opt-in journal delivery (ADR 0003).
 - `Environment` strings are fail-closed: pass `"REMARKET"`, `"LIVE"`, or `"LIVE:<BROKER>"` (e.g. `"LIVE:ECO"`).
 - Production wheels omit `_testing` and `Fake*` doubles; pass `--features testing` when running the offline Python test suite (`uv run --no-sync maturin develop --features testing`).
 - Validated offline via Rust + Python 3.12 & 3.14 CI and manually smoke-checked against reMarkets (`REMARKET`) via opt-in local checks.
 
 ## Non-Negotiable Invariants
-1. **Market Data only (`0.1.x`)**: No order submission, cancellation, replacement, or execution reports.
+1. **Market Data only (until an explicit order-routing ADR)**: No order submission, cancellation, replacement, or execution reports.
 2. **Adapter boundary**: Wrap `pyxoms` / `xoms_core` behind a host-owned `Protocol` or trait (see `examples/adapter_pattern.py` and `skills/xoms-integration/SKILL.md`).
 3. **Financial precision**: Always use `Decimal` for prices and sizes; never `f64`.
 4. **No live data or secrets in code/tests**: Use synthetic fixtures only; credentials come exclusively from runtime env vars or `.env` outside git.

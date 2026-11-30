@@ -5,8 +5,8 @@
 //! xOMS market data endpoints. It is unaffiliated with Primary S.A., A3 Mercados
 //! (Matba Rofex), or BYMA.
 //!
-//! MVP scope (`0.1.x`) is strictly **Market Data only**; order routing is
-//! intentionally disabled.
+//! Scope is strictly **Market Data only**; order routing is intentionally disabled until an
+//! explicit order-routing ADR.
 
 pub mod caucion;
 pub mod clock;

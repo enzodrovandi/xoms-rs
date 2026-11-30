@@ -14,7 +14,7 @@ Unofficial Rust (`xoms-core`) + Python (`pyxoms`) Market Data client compatible 
 
 ## Hard Rules
 
-1. **Market Data only in `0.1.x`**: Never add order-routing endpoints (`newSingleOrder`, `cancelById`, `replaceById`, or WS order frames).
+1. **Market Data only (until an explicit order-routing ADR)**: Never add order-routing endpoints (`newSingleOrder`, `cancelById`, `replaceById`, or WS order frames).
 2. **Zero real market data or secrets**: Never commit, log, or embed real exchange quotes, catalogs, tokens, passwords, or `.env` files. All fixtures must be 100% synthetic.
 3. **Financial types & safety**: Never use `f64` for prices, sizes, or monetary amounts (`rust_decimal` / `Decimal` only). Wrap credentials/tokens in secret types redacted in `Debug` and logs.
 4. **No OpenSSL**: Keep `openssl-sys` banned (`deny.toml`); use `rustls`.

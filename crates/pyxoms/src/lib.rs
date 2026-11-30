@@ -1,5 +1,5 @@
 //! Python ABI3 extension module exposing [`xoms_core`] primitives, async REST client,
-//! and conflated WebSocket stream to Python.
+//! and the conflated or journal WebSocket stream to Python.
 
 mod client;
 mod convert;
@@ -28,7 +28,7 @@ fn core_version() -> &'static str {
     xoms_core::core_version()
 }
 
-/// Returns `false` in `v0.1.x` because order routing is intentionally omitted.
+/// Returns `false` because order routing is intentionally omitted until an explicit ADR.
 #[pyfunction]
 fn order_routing_enabled() -> bool {
     xoms_core::ORDER_ROUTING_ENABLED

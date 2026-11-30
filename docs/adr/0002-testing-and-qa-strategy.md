@@ -55,6 +55,13 @@ Each milestone requires its corresponding QA layer before merging into `main`:
    - **Regression coverage for lifecycle & cancel-safety**: Explicit unit tests guard `WsClient` future cancellation mid-authentication and mid-handshake as well as flapping sessions under `healthy_session_threshold`.
    - **Benchmarks**: `criterion` micro-benchmarks in `crates/xoms-core/benches/market_data_bench.rs` (parsing, `smd` building, catalog decoding, and conflation hot paths) plus Python p99 latency/throughput measurements in `benchmarks/bench_pyxoms.py`.
 
+5. **Stage 5 — Opt-In Journal Delivery (Done)**
+   - Defined in [ADR 0003](0003-journal-delivery-mode.md) ("Quality Assurance").
+   - **Unit + property tests**: `crates/xoms-core/src/journal.rs` and `crates/xoms-core/tests/proptest_stage5.rs` (lossless ordering, journal/conflator state equivalence, contiguous sequences, overflow if and only if capacity is exceeded).
+   - **Sans-I/O simulation**: a journal consumer on `WsClient` + `FakeWsTransport` + `FakeClock` across seeded reconnects (session boundaries bracket every session, timestamps come from the injected clock).
+   - **Python FFI tests**: `tests/test_journal_delivery.py` (read semantics, `JournalOverflowError` attributes, mode guards, omitted vs cleared books).
+   - **Regression guard**: conflated output must stay identical to the previous release for the same synthetic input; journal benches sit next to the conflation benches.
+
 ### 4. Planned & Opt-In Out-of-CI Gates
 
 - **Planned coverage-guided fuzzing (`cargo-fuzz` / `libFuzzer`, nightly, opt-in)**: Future nightly fuzzing targets over untrusted network parsers (`parse_inbound_frame`, `ParsedSymbol::parse`, REST catalog decoders) to complement `proptest` UTF-8 invariance checks (no `fuzz/` targets are currently shipped in `0.1.x`).
