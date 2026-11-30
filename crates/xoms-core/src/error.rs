@@ -1,8 +1,35 @@
 //! Typed error hierarchy for `xoms-core`.
 
 use crate::config::Environment;
+use crate::types::ProductId;
 use crate::ws::transport::WsTransportError;
 use thiserror::Error;
+
+/// Bounded [`crate::journal::Journal`] capacity was exhausted.
+///
+/// The journal is poisoned after the first overflow: every later write returns this same error,
+/// while entries accepted before the overflow remain drainable.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "journal capacity of {capacity} entries exhausted after sequence {last_accepted_sequence} \
+     (rejected {}); drain the journal faster or increase its capacity",
+    rejected_write(.product.as_ref())
+)]
+pub struct JournalOverflow {
+    /// Configured logical journal capacity.
+    pub capacity: usize,
+    /// Sequence of the last entry accepted before the overflow (`0` when none was accepted).
+    pub last_accepted_sequence: u64,
+    /// Instrument of the rejected `Md` write, or `None` when a session boundary was rejected.
+    pub product: Option<ProductId>,
+}
+
+fn rejected_write(product: Option<&ProductId>) -> String {
+    product.map_or_else(
+        || "session boundary".to_owned(),
+        |p| format!("market data for {}:{}", p.symbol, p.market_id),
+    )
+}
 
 /// Top-level error returned by `xoms-core` operations.
 #[derive(Debug, Error)]

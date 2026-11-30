@@ -13,6 +13,7 @@ pub mod clock;
 pub mod config;
 pub mod conflation;
 pub mod error;
+pub mod journal;
 pub mod protocol;
 pub mod rest;
 pub mod types;
