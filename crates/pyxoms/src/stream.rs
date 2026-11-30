@@ -380,13 +380,13 @@ impl MarketDataStream {
     }
 
     fn drain_dirty(&self) -> PyResult<Vec<ConflatedQuote>> {
-        conflated_only(&self.shared, "drain_dirty()")?;
         let mut guard = self
             .shared
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Delivery::Conflated(conflator) = &mut guard.delivery else {
-            return Ok(Vec::new());
+            drop(guard);
+            return conflated_only(&self.shared, "drain_dirty()").map(|()| Vec::new());
         };
         Ok(conflator
             .drain_dirty()
@@ -675,18 +675,26 @@ impl JournalDrain {
 }
 
 /// Drains up to `max` entries following the ADR 0003 read semantics.
+///
+/// For the iterator (`stop_when_empty`), an empty journal on a live stream returns `None` so the
+/// await-then bridge waits again instead of ending iteration; only a clean close stops it.
 fn drain_journal_now(
     py: Python<'_>,
     shared: &RwLock<SharedStreamState>,
     max: NonZeroUsize,
     stop_when_empty: bool,
 ) -> PyResult<Py<PyAny>> {
-    let entries = try_take(shared, &|state| take_journal_or_terminal(state, max))
-        .unwrap_or(Ok(Vec::new()))?;
-    if stop_when_empty && entries.is_empty() {
-        return Err(PyStopAsyncIteration::new_err(()));
+    match try_take(shared, &|state| take_journal_or_terminal(state, max)) {
+        None if stop_when_empty => Ok(py.None()),
+        None => entries_to_py(py, Vec::new()),
+        Some(entries) => {
+            let entries = entries?;
+            if stop_when_empty && entries.is_empty() {
+                return Err(PyStopAsyncIteration::new_err(()));
+            }
+            entries_to_py(py, entries)
+        }
     }
-    entries_to_py(py, entries)
 }
 
 /// Factory for the non-draining readiness wait, created only when the read actually starts.

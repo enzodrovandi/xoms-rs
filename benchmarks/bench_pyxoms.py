@@ -122,6 +122,7 @@ async def bench_journal_stream_burst(
         frames,
         symbols=[f"SYNTH/{i}" for i in range(symbols)],
         hold_open_gate=hold_gate,
+        # Headroom for SessionBoundary entries so the burst measures throughput, not overflow.
         delivery=DeliveryMode.journal(total_frames + 16),
     )
 

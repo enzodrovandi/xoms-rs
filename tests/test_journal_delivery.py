@@ -464,3 +464,33 @@ def test_journal_read_cancelled_before_start_emits_no_runtime_warning() -> None:
     assert result.returncode == 0, result.stderr
     assert "never awaited" not in result.stderr
     assert result.stdout.strip() == "ok"
+
+
+def test_journal_iterator_keeps_waiting_when_another_reader_drains_first() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        stream = _journal_stream([_last("1.00"), _last("2.00"), _last("3.00")], 16, hold=hold)
+        async with stream:
+            for _ in range(400):
+                if stream.journal_len == 4:
+                    break
+                await asyncio.sleep(0.005)
+            iterator = stream.journal()
+            task = asyncio.ensure_future(iterator.__anext__())
+            await asyncio.sleep(0)
+            time.sleep(0.05)  # readiness resolves on Tokio while the loop is blocked
+            # Another reader empties the journal before the iterator's drain step runs.
+            assert len(stream.drain_journal()) == 4
+            await asyncio.sleep(0.05)
+            # The stream is still open, so the iterator must keep waiting, not stop.
+            assert not task.done()
+            await stream.close()
+            for _ in range(400):
+                if task.done():
+                    break
+                await asyncio.sleep(0.005)
+            assert task.done()
+            assert isinstance(task.exception(), StopAsyncIteration)
+        hold.release()
+
+    asyncio.run(run())
