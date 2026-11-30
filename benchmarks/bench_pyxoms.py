@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 
-from pyxoms import Conflator
+from pyxoms import Conflator, DeliveryMode, MarketDataEntry
 from pyxoms._pyxoms import _testing
 
 
@@ -113,9 +113,46 @@ async def bench_async_stream_burst(total_frames: int = 10_000, symbols: int = 50
     )
 
 
+async def bench_journal_stream_burst(
+    total_frames: int = 10_000, symbols: int = 50, max_entries: int = 1024
+) -> None:
+    frames = _build_synthetic_frames(total_frames, symbols=symbols)
+    hold_gate = _testing.SyntheticGate()
+    stream = _testing.create_synthetic_stream(
+        frames,
+        symbols=[f"SYNTH/{i}" for i in range(symbols)],
+        hold_open_gate=hold_gate,
+        delivery=DeliveryMode.journal(total_frames + 16),
+    )
+
+    t0 = time.perf_counter_ns()
+    received = 0
+    batches = 0
+    async with stream:
+        while received < total_frames:
+            batch = await stream.wait_journal(timeout_ms=2_000, max_entries=max_entries)
+            if not batch:
+                break
+            batches += 1
+            received += sum(1 for entry in batch if isinstance(entry, MarketDataEntry))
+        high_watermark = stream.journal_high_watermark
+        hold_gate.release()
+    elapsed_s = (time.perf_counter_ns() - t0) / 1e9
+
+    print(
+        f"[Journal burst ({total_frames} frames, {symbols} symbols, max_entries={max_entries})] "
+        f"elapsed={elapsed_s * 1_000:.2f} ms | "
+        f"throughput={received / elapsed_s:,.0f} msg/s | "
+        f"received={received} | batches={batches} | "
+        f"high_watermark={high_watermark}"
+    )
+
+
 def main() -> None:
     bench_conflator_batch()
     asyncio.run(bench_async_stream_burst())
+    for max_entries in (64, 1024):
+        asyncio.run(bench_journal_stream_burst(max_entries=max_entries))
 
 
 if __name__ == "__main__":

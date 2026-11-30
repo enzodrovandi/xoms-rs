@@ -1,12 +1,17 @@
-//! Criterion micro-benchmarks for `xoms-core` parsing, serialization, and conflation hot paths.
+//! Criterion micro-benchmarks for `xoms-core` parsing, serialization, conflation, and journal
+//! hot paths.
 //!
 //! All fixtures are 100% synthetic.
 
 use std::hint::black_box;
+use std::num::NonZeroUsize;
+
+use jiff::Timestamp;
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 
 use xoms_core::conflation::Conflator;
+use xoms_core::journal::Journal;
 use xoms_core::protocol::md::MarketDataMessage;
 use xoms_core::protocol::smd::SubscribeMarketData;
 use xoms_core::rest::InstrumentCatalog;
@@ -140,6 +145,27 @@ fn bench_conflator_burst(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_journal_burst(c: &mut Criterion) {
+    let burst = build_synthetic_md_burst(1_000, 50);
+    let capacity = NonZeroUsize::new(burst.len()).unwrap();
+    let received_at = Timestamp::from_second(1_700_000_000).unwrap();
+    let mut group = c.benchmark_group("journal");
+    group.throughput(Throughput::Elements(burst.len() as u64));
+    group.bench_function("journal_burst_1000_frames_50_symbols", |b| {
+        b.iter_batched(
+            || Journal::new(capacity),
+            |mut journal| {
+                for msg in &burst {
+                    journal.ingest(black_box(msg), received_at).unwrap();
+                }
+                black_box(journal.drain(capacity))
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    group.finish();
+}
+
 fn bench_parse_catalog(c: &mut Criterion) {
     let payload = build_synthetic_catalog_json(200);
     let mut group = c.benchmark_group("catalog");
@@ -156,6 +182,7 @@ criterion_group!(
     bench_parse_symbol,
     bench_build_smd,
     bench_conflator_burst,
+    bench_journal_burst,
     bench_parse_catalog
 );
 criterion_main!(benches);
