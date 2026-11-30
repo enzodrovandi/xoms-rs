@@ -9,7 +9,7 @@ import sys
 import textwrap
 import threading
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from datetime import UTC
 from decimal import Decimal
 
@@ -55,12 +55,36 @@ async def _collect(stream: MarketDataStream, count: int) -> list[JournalEntry]:
     return entries
 
 
-async def _wait_closed(stream: MarketDataStream) -> None:
-    for _ in range(400):
-        if stream.is_closed:
-            return
+async def _until(predicate: Callable[[], bool], what: str, timeout_s: float = 2.0) -> None:
+    """Polls without blocking the loop; fails loudly instead of silently moving on."""
+    deadline = time.monotonic() + timeout_s
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
         await asyncio.sleep(0.005)
-    raise AssertionError("stream did not close")
+
+
+def _block_until(predicate: Callable[[], bool], what: str, timeout_s: float = 3.0) -> None:
+    """Polls while blocking the event loop, so loop callbacks cannot run in the meantime."""
+    deadline = time.monotonic() + timeout_s
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.002)
+
+
+def _let_tokio_resolve_while_loop_blocked() -> None:
+    """Blocks the loop briefly so a Tokio readiness wait can resolve before the next loop step.
+
+    This only sets up the race under test. If Tokio is slower than this on a loaded runner, the
+    cancel or steal lands before readiness instead: assertions still hold, the race is just not
+    exercised on that run.
+    """
+    time.sleep(0.05)
+
+
+async def _wait_closed(stream: MarketDataStream) -> None:
+    await _until(lambda: stream.is_closed, "the stream to close")
 
 
 def _journal_stream(
@@ -136,10 +160,7 @@ def test_drain_journal_respects_max_entries_and_validates_it() -> None:
         stream = _journal_stream([_last("1.00"), _last("2.00"), _last("3.00")], 16, hold=hold)
 
         async with stream:
-            for _ in range(400):
-                if stream.journal_len == 4:
-                    break
-                await asyncio.sleep(0.005)
+            await _until(lambda: stream.journal_len == 4, "stream.journal_len == 4")
             first = stream.drain_journal(max_entries=2)
             rest = stream.drain_journal()
             with pytest.raises(ConfigError):
@@ -342,14 +363,11 @@ def test_cancelled_wait_journal_never_loses_entries() -> None:
         hold = _testing.SyntheticGate()
         stream = _journal_stream([_last("1.00"), _last("2.00"), _last("3.00")], 16, hold=hold)
         async with stream:
-            for _ in range(400):
-                if stream.journal_len == 4:
-                    break
-                await asyncio.sleep(0.005)
+            await _until(lambda: stream.journal_len == 4, "stream.journal_len == 4")
             task = asyncio.create_task(stream.wait_journal())
             await asyncio.sleep(0)
             # Let the Rust side finish while the loop is blocked, then cancel before delivery.
-            time.sleep(0.05)
+            _let_tokio_resolve_while_loop_blocked()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -472,24 +490,18 @@ def test_journal_iterator_keeps_waiting_when_another_reader_drains_first() -> No
         hold = _testing.SyntheticGate()
         stream = _journal_stream([_last("1.00"), _last("2.00"), _last("3.00")], 16, hold=hold)
         async with stream:
-            for _ in range(400):
-                if stream.journal_len == 4:
-                    break
-                await asyncio.sleep(0.005)
+            await _until(lambda: stream.journal_len == 4, "stream.journal_len == 4")
             iterator = stream.journal()
             task = asyncio.ensure_future(iterator.__anext__())
             await asyncio.sleep(0)
-            time.sleep(0.05)  # readiness resolves on Tokio while the loop is blocked
+            _let_tokio_resolve_while_loop_blocked()
             # Another reader empties the journal before the iterator's drain step runs.
             assert len(stream.drain_journal()) == 4
             await asyncio.sleep(0.05)
             # The stream is still open, so the iterator must keep waiting, not stop.
             assert not task.done()
             await stream.close()
-            for _ in range(400):
-                if task.done():
-                    break
-                await asyncio.sleep(0.005)
+            await _until(lambda: task.done(), "task.done()")
             assert task.done()
             assert isinstance(task.exception(), StopAsyncIteration)
         hold.release()
@@ -503,14 +515,15 @@ def test_wait_journal_keeps_waiting_when_another_reader_drains_first() -> None:
             hold = _testing.SyntheticGate()
             stream = _journal_stream([_last("1.00"), _last("2.00")], 16, hold=hold)
             async with stream:
-                for _ in range(400):
-                    if stream.journal_len == 3:
-                        break
-                    await asyncio.sleep(0.005)
+
+                def three_pending(s: MarketDataStream = stream) -> bool:
+                    return s.journal_len == 3
+
+                await _until(three_pending, "three pending entries")
                 started = time.monotonic()
                 task = asyncio.ensure_future(stream.wait_journal(timeout_ms=timeout_ms))
                 await asyncio.sleep(0)
-                time.sleep(0.05)  # readiness resolves on Tokio while the loop is blocked
+                _let_tokio_resolve_while_loop_blocked()
                 assert len(stream.drain_journal()) == 3
                 await asyncio.sleep(0.05)
                 # Not an empty batch on a live stream: keep waiting (until the deadline, if any).
@@ -534,13 +547,13 @@ def test_cancelled_wait_dirty_keeps_the_dirty_flag() -> None:
             hold_open_gate=hold,
         )
         async with stream:
-            for _ in range(400):
-                if stream.stats().md_frames_processed == 2:
-                    break
-                await asyncio.sleep(0.005)
+            await _until(
+                lambda: stream.stats().md_frames_processed == 2,
+                "stream.stats().md_frames_processed == 2",
+            )
             task = asyncio.create_task(stream.wait_dirty())
             await asyncio.sleep(0)
-            time.sleep(0.05)
+            _let_tokio_resolve_while_loop_blocked()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -579,10 +592,7 @@ def test_cancel_during_retry_never_loses_the_next_update(reader: str) -> None:
 
         async with stream:
             if journal:
-                for _ in range(400):
-                    if stream.journal_len:
-                        break
-                    await asyncio.sleep(0.005)
+                await _until(lambda: bool(stream.journal_len), "stream.journal_len")
                 stream.drain_journal()  # connected boundary
             first = asyncio.ensure_future(read())
             second = asyncio.ensure_future(read())
@@ -597,10 +607,8 @@ def test_cancel_during_retry_never_loses_the_next_update(reader: str) -> None:
             assert not loser.done()  # it lost the race and is waiting again
             # Block the loop until the reconnect delivers SYNB, so the loser's second readiness
             # resolves on Tokio, then cancel it before its drain step can run.
-            deadline = time.monotonic() + 3
-            while stream.stats().md_frames_processed < 2 and time.monotonic() < deadline:
-                time.sleep(0.002)
-            time.sleep(0.05)
+            _block_until(lambda: stream.stats().md_frames_processed == 2, "the reconnect frame")
+            _let_tokio_resolve_while_loop_blocked()
             loser.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await loser
