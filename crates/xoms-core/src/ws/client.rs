@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use jiff::Timestamp;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
 use crate::clock::{Clock, Sleeper, SystemClock, TokioSleeper};
@@ -405,6 +406,15 @@ impl WsClient {
         self.engine.stats()
     }
 
+    /// Returns the current UTC time from the injected [`Clock`].
+    ///
+    /// Consumers use it to timestamp journal entries with the same clock the engine uses, which
+    /// keeps simulations deterministic under `FakeClock`.
+    #[must_use]
+    pub fn now_utc(&self) -> Timestamp {
+        self.clock.now_utc()
+    }
+
     /// Returns products pruned by missing-product server errors.
     #[must_use]
     pub fn pruned_products(&self) -> &BTreeSet<ProductId> {
@@ -735,6 +745,34 @@ mod tests {
         Arc::new(FakeClock::new(
             "2026-06-01T14:00:00Z".parse::<Timestamp>().unwrap(),
         ))
+    }
+
+    #[test]
+    fn now_utc_reads_the_injected_clock() {
+        let clock = fake_clock();
+        let sleeper = Arc::new(FakeSleeper::new(clock.clone()));
+        let http = Arc::new(ScriptedAuthHttp::new(Vec::new()));
+        let auth = Arc::new(AuthManager::new(synth_config(), http, clock.clone()));
+        let transport = Arc::new(FakeWsTransport::with_outcomes(Vec::new()));
+        let client = WsClient::with_components(
+            synth_config(),
+            WsConfig::default(),
+            auth,
+            transport,
+            clock.clone(),
+            sleeper,
+        )
+        .unwrap();
+
+        assert_eq!(
+            client.now_utc(),
+            "2026-06-01T14:00:00Z".parse::<Timestamp>().unwrap()
+        );
+        clock.advance(Duration::from_secs(90));
+        assert_eq!(
+            client.now_utc(),
+            "2026-06-01T14:01:30Z".parse::<Timestamp>().unwrap()
+        );
     }
 
     #[tokio::test]

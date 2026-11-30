@@ -281,6 +281,10 @@ pub enum WsError {
     /// Operation attempted after the WebSocket engine was shut down.
     #[error("WebSocket engine is closed")]
     Closed,
+
+    /// Opt-in journal delivery exhausted its bounded capacity; the stream must stop.
+    #[error(transparent)]
+    JournalOverflow(#[from] JournalOverflow),
 }
 
 pub(crate) fn is_tls_error_chain(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -305,7 +309,21 @@ pub(crate) fn is_tls_error_chain(err: &(dyn std::error::Error + 'static)) -> boo
 mod tests {
     use std::fmt;
 
-    use super::is_tls_error_chain;
+    use super::{is_tls_error_chain, JournalOverflow, WsError};
+
+    #[test]
+    fn journal_overflow_converts_into_ws_error_keeping_message_and_context() {
+        let overflow = JournalOverflow {
+            capacity: 8,
+            last_accepted_sequence: 8,
+            product: None,
+        };
+
+        let err = WsError::from(overflow.clone());
+
+        assert_eq!(err.to_string(), overflow.to_string());
+        assert!(matches!(err, WsError::JournalOverflow(inner) if inner == overflow));
+    }
 
     #[derive(Debug)]
     struct MsgErr(&'static str);
