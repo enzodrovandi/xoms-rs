@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
+import textwrap
+import threading
+import time
 from datetime import UTC
 from decimal import Decimal
 
@@ -182,6 +187,7 @@ def test_overflow_delivers_accepted_entries_then_raises_visible_error() -> None:
         events = [e.kind for e in stream.drain_events()]
         assert "journal_overflow" in events
         assert stream.is_closed is True
+        assert stream.stats().state == "closed"
         hold.release()
         await stream.close()
 
@@ -292,3 +298,133 @@ def test_journal_iterator_stops_cleanly_on_close() -> None:
         assert stream.drain_journal() == []
 
     asyncio.run(run())
+
+
+def test_async_reads_return_pending_entries_before_overflow_error() -> None:
+    async def run() -> None:
+        for reader in ("wait_journal", "journal"):
+            hold = _testing.SyntheticGate()
+            stream = _journal_stream([_last("1.00"), _last("2.00"), _last("3.00")], 3, hold=hold)
+            await stream.start()
+            await _wait_closed(stream)
+
+            got: list[int] = []
+            with pytest.raises(JournalOverflowError):
+                if reader == "wait_journal":
+                    while True:
+                        batch = await stream.wait_journal(timeout_ms=500, max_entries=2)
+                        got.extend(e.sequence for e in batch)
+                else:
+                    async for batch in stream.journal(max_entries=2):
+                        got.extend(e.sequence for e in batch)
+            assert got == [1, 2, 3], reader
+            hold.release()
+            await stream.close()
+
+    asyncio.run(run())
+
+
+def test_wait_journal_returns_empty_after_clean_close() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        stream = _journal_stream([_last("1.00")], 8, hold=hold)
+        async with stream:
+            assert len(await _collect(stream, 2)) == 2
+        hold.release()
+        assert await stream.wait_journal(timeout_ms=500) == []
+
+    asyncio.run(run())
+
+
+def test_cancelled_wait_journal_never_loses_entries() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        stream = _journal_stream([_last("1.00"), _last("2.00"), _last("3.00")], 16, hold=hold)
+        async with stream:
+            for _ in range(400):
+                if stream.journal_len == 4:
+                    break
+                await asyncio.sleep(0.005)
+            task = asyncio.create_task(stream.wait_journal())
+            await asyncio.sleep(0)
+            # Let the Rust side finish while the loop is blocked, then cancel before delivery.
+            time.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert [e.sequence for e in stream.drain_journal()] == [1, 2, 3, 4]
+            hold.release()
+
+    asyncio.run(run())
+
+
+def test_wait_journal_releases_the_gil_while_waiting() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        stream = _journal_stream([], 8, hold=hold)
+        ticks = 0
+        stop = threading.Event()
+
+        def spin() -> None:
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+
+        async with stream:
+            await _collect(stream, 1)  # connected boundary
+            worker = threading.Thread(target=spin)
+            worker.start()
+            assert await stream.wait_journal(timeout_ms=200) == []
+            stop.set()
+            worker.join()
+            hold.release()
+        assert ticks > 1_000
+
+    asyncio.run(run())
+
+
+def test_subscribe_after_overflow_does_not_deadlock_with_concurrent_drain() -> None:
+    script = textwrap.dedent(
+        """
+        import asyncio, json, threading
+        from pyxoms import DeliveryMode, JournalOverflowError
+        from pyxoms._pyxoms import _testing
+
+        def frame(price):
+            return json.dumps({"type": "Md", "timestamp": 1700000000,
+                "instrumentId": {"symbol": "SYNA", "marketId": "ROFX"},
+                "marketData": {"LA": {"price": price, "size": "1"}}})
+
+        async def main():
+            hold = _testing.SyntheticGate()
+            stream = _testing.create_synthetic_stream(
+                [frame("1.00"), frame("2.00"), frame("3.00")], symbols=["SYNA"],
+                hold_open_gate=hold, delivery=DeliveryMode.journal(2))
+            await stream.start()
+            while not stream.is_closed:
+                await asyncio.sleep(0.005)
+            stop = threading.Event()
+            def hammer():
+                while not stop.is_set():
+                    stream.drain_events()
+            worker = threading.Thread(target=hammer, daemon=True)
+            worker.start()
+            for _ in range(50):
+                try:
+                    await stream.subscribe(["SYNA"])
+                except JournalOverflowError:
+                    pass
+            stop.set()
+            worker.join()
+            hold.release()
+            await stream.close()
+
+        asyncio.run(main())
+        print("ok")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"

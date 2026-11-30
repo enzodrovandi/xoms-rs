@@ -33,7 +33,7 @@ use xoms_core::ws::{
 use crate::convert::parse_symbol_products;
 use crate::errors::{ws_err, ConfigError};
 use crate::journal::{entries_to_py, positive_count};
-use crate::runtime::{spawn_lazy_coro, tokio_runtime, CatchUnwindFuture};
+use crate::runtime::{await_then, spawn_lazy_coro, tokio_runtime, CatchUnwindFuture};
 use crate::types::{
     conflator_byma_settlements, conflator_caucion_curve, BymaSettlementQuotes, CaucionCurve,
     ConflatedQuote, ProductId, StreamEvent, WsStats,
@@ -172,6 +172,7 @@ impl SharedStreamState {
         let err = CoreWsError::JournalOverflow(overflow);
         self.fatal_error = Some(err.clone());
         self.closed = true;
+        self.state = WsState::Closed;
         transition_ready(ready_tx, ReadyState::Failed(err));
     }
 
@@ -301,13 +302,13 @@ impl MarketDataStream {
                     .await
                     .is_err()
                 {
-                    let guard = shared
+                    // Clone under the lock, convert after releasing it: `ws_err` may take the GIL.
+                    let fatal = shared
                         .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(err) = &guard.fatal_error {
-                        return Err(ws_err(err.clone()));
-                    }
-                    return Err(ws_err(CoreWsError::Closed));
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .fatal_error
+                        .clone();
+                    return Err(ws_err(fatal.unwrap_or(CoreWsError::Closed)));
                 }
                 Ok(())
             },
@@ -398,9 +399,7 @@ impl MarketDataStream {
     fn drain_journal(&self, py: Python<'_>, max_entries: i64) -> PyResult<Py<PyAny>> {
         journal_only(&self.shared, "drain_journal()")?;
         let max = positive_count("max_entries", max_entries)?;
-        let entries = try_take(&self.shared, &|state| take_journal_or_terminal(state, max))
-            .unwrap_or(Ok(Vec::new()))?;
-        entries_to_py(py, entries)
+        drain_journal_now(py, &self.shared, max, false)
     }
 
     #[pyo3(signature = (timeout_ms=None, max_entries=DEFAULT_MAX_ENTRIES))]
@@ -412,19 +411,8 @@ impl MarketDataStream {
     ) -> PyResult<Py<PyAny>> {
         journal_only(&self.shared, "wait_journal()")?;
         let max = positive_count("max_entries", max_entries)?;
-        let shared = Arc::clone(&self.shared);
-        let version_rx = self.version_tx.subscribe();
         let timeout = timeout_ms.map(Duration::from_millis);
-        spawn_lazy_coro(
-            py,
-            async move {
-                wait_for(&shared, version_rx, timeout, |state| {
-                    take_journal_or_terminal(state, max)
-                })
-                .await
-            },
-            entries_to_py,
-        )
+        journal_read_coro(py, &self.shared, &self.version_tx, timeout, max, false)
     }
 
     #[pyo3(signature = (max_entries=DEFAULT_MAX_ENTRIES))]
@@ -660,24 +648,83 @@ impl JournalIterator {
     }
 
     fn __anext__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let shared = Arc::clone(&self.shared);
-        let version_rx = self.version_tx.subscribe();
-        let max = self.max_entries;
-        spawn_lazy_coro(
+        journal_read_coro(
             py,
-            async move {
-                let batch = wait_for(&shared, version_rx, None, |state| {
-                    take_journal_or_terminal(state, max)
-                })
-                .await?;
-                if batch.is_empty() {
-                    return Err(PyStopAsyncIteration::new_err(()));
-                }
-                Ok(batch)
-            },
-            entries_to_py,
+            &self.shared,
+            &self.version_tx,
+            None,
+            self.max_entries,
+            true,
         )
     }
+}
+
+/// Destructive journal read invoked on the event loop thread after readiness was awaited.
+#[pyclass(frozen, module = "pyxoms")]
+struct JournalDrain {
+    shared: Arc<RwLock<SharedStreamState>>,
+    max_entries: NonZeroUsize,
+    stop_when_empty: bool,
+}
+
+#[pymethods]
+impl JournalDrain {
+    fn __call__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        drain_journal_now(py, &self.shared, self.max_entries, self.stop_when_empty)
+    }
+}
+
+/// Drains up to `max` entries following the ADR 0003 read semantics.
+fn drain_journal_now(
+    py: Python<'_>,
+    shared: &RwLock<SharedStreamState>,
+    max: NonZeroUsize,
+    stop_when_empty: bool,
+) -> PyResult<Py<PyAny>> {
+    let entries = try_take(shared, &|state| take_journal_or_terminal(state, max))
+        .unwrap_or(Ok(Vec::new()))?;
+    if stop_when_empty && entries.is_empty() {
+        return Err(PyStopAsyncIteration::new_err(()));
+    }
+    entries_to_py(py, entries)
+}
+
+/// Builds a cancel-safe journal read: Tokio only waits until entries or a terminal state exist,
+/// and the destructive drain runs on the event loop thread in the same step that returns it.
+fn journal_read_coro(
+    py: Python<'_>,
+    shared: &Arc<RwLock<SharedStreamState>>,
+    version_tx: &watch::Sender<u64>,
+    timeout: Option<Duration>,
+    max_entries: NonZeroUsize,
+    stop_when_empty: bool,
+) -> PyResult<Py<PyAny>> {
+    let wait_shared = Arc::clone(shared);
+    let version_rx = version_tx.subscribe();
+    let ready = spawn_lazy_coro(
+        py,
+        async move {
+            wait_for(&wait_shared, version_rx, timeout, journal_ready)
+                .await
+                .map(|_| ())
+        },
+        |py, ()| Ok(py.None()),
+    )?;
+    let drain = Py::new(
+        py,
+        JournalDrain {
+            shared: Arc::clone(shared),
+            max_entries,
+            stop_when_empty,
+        },
+    )?;
+    await_then(py, ready, drain.into_any())
+}
+
+/// Readiness check that never drains: pending entries, a fatal error, or a closed stream.
+fn journal_ready(state: &mut SharedStreamState) -> Option<Result<Vec<()>, CoreWsError>> {
+    let pending = state.delivery.journal().is_some_and(|j| !j.is_empty());
+    (pending || state.fatal_error.is_some() || state.closed).then(|| Ok(Vec::new()))
 }
 
 fn quotes_to_py(py: Python<'_>, quotes: Vec<CoreConflatedQuote>) -> PyResult<Py<PyAny>> {

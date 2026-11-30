@@ -15,6 +15,7 @@ use tokio::task::AbortHandle;
 static TOKIO_RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 static DRIVE_LAZY_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static RESOLVE_FUTURE_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static WAIT_THEN_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 type StarterFn = Box<dyn FnOnce(Py<PyAny>, Py<PyAny>, Py<PyAny>) -> AbortHandle + Send>;
 
@@ -38,6 +39,24 @@ fn drive_lazy_fn(py: Python<'_>) -> PyResult<&Py<PyAny>> {
             PyModule::from_code(py, code, c"pyxoms/_asyncio_bridge.py", c"pyxoms._asyncio_bridge")?;
         Ok(bridge.getattr("_drive_lazy")?.unbind())
     })
+}
+
+/// Returns a coroutine that awaits `ready` and then calls `then()` on the event loop thread.
+///
+/// A cancellation can only land on the `await`, never between `then()` producing its result and
+/// the caller receiving it, so a destructive read inside `then()` cannot lose data on cancel.
+pub(crate) fn await_then(py: Python<'_>, ready: Py<PyAny>, then: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    let func = WAIT_THEN_FN.get_or_try_init(py, || {
+        let code = c"async def _await_then(ready, then):\n    await ready\n    return then()\n";
+        let bridge = PyModule::from_code(
+            py,
+            code,
+            c"pyxoms/_await_then_bridge.py",
+            c"pyxoms._await_then_bridge",
+        )?;
+        Ok::<_, PyErr>(bridge.getattr("_await_then")?.unbind())
+    })?;
+    Ok(func.bind(py).call1((ready, then))?.unbind())
 }
 
 fn resolve_future_fn(py: Python<'_>) -> PyResult<&Py<PyAny>> {
