@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Opt-in journal delivery** ([ADR 0003](docs/adr/0003-journal-delivery-mode.md)): `MarketDataClient.stream(..., delivery=DeliveryMode.journal(capacity))` keeps every `Md` update in arrival order in a bounded journal, with `SessionBoundary` entries on every connect and disconnect. Read it with `wait_journal`, `drain_journal`, or `async for batch in stream.journal()`; size it with `journal_len` and `journal_high_watermark`. Conflated delivery stays the default and is unchanged.
+- **Cancel-safe journal reads**: cancelling `wait_journal()` or a `stream.journal()` iteration (including `asyncio.wait_for` timeouts) never loses entries.
 - **Fail-fast overflow**: when the journal is full the stream closes the socket, emits a `journal_overflow` event, and raises `JournalOverflowError` (a `WsError` with `capacity`, `last_accepted_sequence`, and `product`) after returning every entry accepted before the overflow. No update is dropped silently.
 - **New Python value objects**: `DeliveryMode`, `MarketDataEntry`, `MarketDataDelta` (`bids` / `offers` are `None` when omitted and `()` when explicitly cleared), `SessionBoundary`, `JournalIterator`, and the `JournalEntry` type alias.
 - **Rust core**: `xoms_core::journal` (`Journal`, `DeliveryMode`, `JournalEntry`, `MarketDataEntry`, `SessionBoundary`), `error::JournalOverflow`, `WsError::JournalOverflow`, and `WsClient::now_utc()`.
@@ -18,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Each delivery mode rejects the other mode's read methods with `ConfigError` (`drain_dirty`, `wait_dirty`, and `async for` on journal streams; journal methods on conflated streams).
 
 ### Fixed
-- `MarketDataStream` now converts terminal errors into Python exceptions only after releasing its shared state lock, removing a potential GIL/lock ordering deadlock in `wait_dirty`.
+- `MarketDataStream` now converts terminal errors into Python exceptions only after releasing its shared state lock, removing a potential GIL/lock ordering deadlock in `wait_dirty` and `subscribe` (reachable after a terminal error while another thread drained events).
 
 ## [0.1.3] - 2026-11-29
 
