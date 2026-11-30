@@ -4,7 +4,7 @@ description: "Trigger: xoms-rs, pyxoms, primary api, xoms adapter, market data g
 license: Apache-2.0
 metadata:
   author: "enzodrovandi"
-  version: "1.0"
+  version: "1.1"
 ---
 
 ## Activation Contract

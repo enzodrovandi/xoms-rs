@@ -27,7 +27,7 @@ pub const ORDER_ROUTING_ENABLED: bool = false;
 /// # Examples
 ///
 /// ```
-/// assert_eq!(xoms_core::core_version(), "0.1.3");
+/// assert_eq!(xoms_core::core_version(), "0.2.0");
 /// assert!(!xoms_core::ORDER_ROUTING_ENABLED);
 /// ```
 #[must_use]
@@ -41,7 +41,7 @@ mod tests {
 
     #[test]
     fn stage0_invariants_hold() {
-        assert_eq!(core_version(), "0.1.3");
+        assert_eq!(core_version(), "0.2.0");
         const { assert!(!ORDER_ROUTING_ENABLED) };
     }
 }

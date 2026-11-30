@@ -1,6 +1,6 @@
 [project]
 name = "pyxoms"
-version = "0.1.3"
+version = "0.2.0"
 description = "Unofficial Rust-powered Python market data client compatible with Primary API / xOMS."
 readme = "README.md"
 authors = [{ name = "Enzo Drovandi" }]

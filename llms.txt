@@ -2,7 +2,7 @@
 
 > Unofficial, independent Rust (`xoms-core`) + Python (`pyxoms`) Market Data client compatible with Primary API / xOMS endpoints. Unaffiliated with Primary S.A., A3 Mercados (Matba Rofex), or BYMA.
 
-## Current Release Status: v0.1.3 (MVP — Market Data Only)
+## Current Release Status: v0.2.0 (Market Data Only)
 
 Stages 0–5 (`xoms-core` domain, protocol, async REST client, stateful conflation, Sans-I/O WebSocket engine over `rustls`, `pyxoms` ABI3 async/conflated Python bindings, `criterion` / Python benchmarks, and opt-in journal delivery) are implemented. Verify exact Python signatures against `python/pyxoms/_pyxoms.pyi`.
 
@@ -31,8 +31,8 @@ Stages 0–5 (`xoms-core` domain, protocol, async REST client, stateful conflati
   - Config & domain (all immutable/frozen): `Credentials`, `XomsConfig` (`.from_env()`), `RetryPolicy`, `WsConfig` (optional `subscription_entries`), `ProductId`, `QuoteLevel`, `TradePrint`, `CaucionSymbol`, `ParsedSymbol`, `BymaSettlementQuotes[T]`, `CaucionCurve[T]`, `Instrument`, `InstrumentCatalog` (`parse_json`, `to_json`, `skipped_count`), `ConflatedQuote`, `WsStats`, `StreamEvent`, `DeliveryMode` (`conflated()`, `journal(capacity)`), `MarketDataDelta`, `MarketDataEntry`, `SessionBoundary`, `JournalEntry` (type alias), `JournalOverflowError` (`capacity`, `last_accepted_sequence`, `product`)
   - Conflator & async clients: `Conflator` (`ingest_json`, `ingest_json_batch` releasing the GIL, `drain_dirty`, `snapshot`, `byma_settlements`, `caucion_curve`), `MarketDataClient` (`fetch_catalog`, `fetch_instruments_all`, `fetch_instruments_details`, `stream`), `MarketDataStream` (`async with`, `async for`, `start(timeout_ms=None)`, `subscribe`, `subscribe_products`, `wait_dirty`, `drain_dirty`, `snapshot`, `get_quote`, `byma_settlements`, `caucion_curve`, `stats`, `pruned_products`, `drain_events`, `dropped_events`, `is_closed`, `close`; journal mode: `stream(..., delivery=DeliveryMode.journal(n))`, `wait_journal`, `drain_journal`, `journal()`, `journal_len`, `journal_high_watermark`)
 
-### Release Notes (v0.1.3)
-- Scope is strictly Market Data only (`ORDER_ROUTING_ENABLED = false`) until an explicit order-routing ADR. Streams are conflated by default; the unreleased `v0.2.0` adds opt-in journal delivery (ADR 0003).
+### Release Notes (v0.2.0)
+- Scope is strictly Market Data only (`ORDER_ROUTING_ENABLED = false`) until an explicit order-routing ADR. Streams are conflated by default; `v0.2.0` adds opt-in, bounded, lossless journal delivery (`delivery=DeliveryMode.journal(capacity)`, ADR 0003) that fails fast with `JournalOverflowError`, and makes every async stream read cancel-safe.
 - `Environment` strings are fail-closed: pass `"REMARKET"`, `"LIVE"`, or `"LIVE:<BROKER>"` (e.g. `"LIVE:ECO"`).
 - Production wheels omit `_testing` and `Fake*` doubles; pass `--features testing` when running the offline Python test suite (`uv run --no-sync maturin develop --features testing`).
 - Validated offline via Rust + Python 3.12 & 3.14 CI and manually smoke-checked against reMarkets (`REMARKET`) via opt-in local checks.

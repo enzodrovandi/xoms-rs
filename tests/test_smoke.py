@@ -3,8 +3,8 @@ from pyxoms import XomsError, __version__, core_version, order_routing_enabled
 
 
 def test_stage0_smoke() -> None:
-    assert __version__ == "0.1.3"
-    assert core_version() == "0.1.3"
+    assert __version__ == "0.2.0"
+    assert core_version() == "0.2.0"
     assert order_routing_enabled() is False
 
 

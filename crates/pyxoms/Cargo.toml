@@ -24,7 +24,7 @@ pyo3 = { workspace = true, features = ["abi3-py312", "extension-module", "rust_d
 rust_decimal = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 url = { workspace = true }
-xoms-core = { path = "../xoms-core", version = "0.1.3" }
+xoms-core = { path = "../xoms-core", version = "0.2.0" }
 
 [lints]
 workspace = true

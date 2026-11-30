@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
 ### Added
 - **Opt-in journal delivery** ([ADR 0003](docs/adr/0003-journal-delivery-mode.md)): `MarketDataClient.stream(..., delivery=DeliveryMode.journal(capacity))` keeps every `Md` update in arrival order in a bounded journal, with `SessionBoundary` entries on every connect and disconnect. Read it with `wait_journal`, `drain_journal`, or `async for batch in stream.journal()`; size it with `journal_len` and `journal_high_watermark`. Conflated delivery stays the default and is unchanged.
 - **Cancel-safe journal reads**: cancelling `wait_journal()` or a `stream.journal()` iteration (including `asyncio.wait_for` timeouts) never loses entries, and a read that loses a race with another reader keeps waiting (up to its `timeout_ms`) instead of returning an empty batch on a live stream.
@@ -95,7 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pure `rustls` TLS (`openssl-sys` banned via `deny.toml`), HTTPS-only REST with redirects disabled, and `wss://`-only WebSockets with bounded connect timeouts.
 - Environment host guards isolating `REMARKET` from live endpoints, redacted `SecretString` credentials/tokens, and `#![forbid(unsafe_code)]` across workspace crates.
 
-[Unreleased]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/enzodrovandi/xoms-rs/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/enzodrovandi/xoms-rs/compare/v0.1.0...v0.1.1
