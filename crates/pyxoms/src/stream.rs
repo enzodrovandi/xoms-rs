@@ -111,6 +111,16 @@ impl Delivery {
         }
     }
 
+    /// Single source of truth for "a read of `kind` has data waiting", shared by the readiness
+    /// wait and the drain so the retry loop cannot disagree with what a drain would return.
+    fn has_pending(&self, kind: ReadKind) -> bool {
+        match (kind, self) {
+            (ReadKind::Dirty, Self::Conflated(conflator)) => conflator.dirty_count() > 0,
+            (ReadKind::Journal(_), Self::Journal(journal)) => !journal.is_empty(),
+            _ => false,
+        }
+    }
+
     const fn journal(&self) -> Option<&Journal> {
         match self {
             Self::Conflated(_) => None,
@@ -158,6 +168,11 @@ impl SharedStreamState {
         self.pruned_products = client.pruned_products().clone();
     }
 
+    /// Fatal error or clean close: reads return what is pending, then this terminal outcome.
+    const fn is_terminal(&self) -> bool {
+        self.fatal_error.is_some() || self.closed
+    }
+
     /// Records a journal overflow as the stream's terminal error (ADR 0003, Decision 4).
     fn record_overflow(&mut self, ready_tx: &watch::Sender<ReadyState>, overflow: JournalOverflow) {
         let (symbol, market_id) = overflow.product.as_ref().map_or((None, None), |p| {
@@ -196,29 +211,19 @@ impl SharedStreamState {
     }
 }
 
-fn conflated_only(shared: &RwLock<SharedStreamState>, method: &str) -> PyResult<()> {
-    let guard = shared
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match guard.delivery {
-        Delivery::Conflated(_) => Ok(()),
-        Delivery::Journal(_) => Err(ConfigError::new_err(format!(
-            "{method} is not available with journal delivery; use drain_journal(), \
-             wait_journal(), or journal()"
-        ))),
-    }
+/// Delivery family of a stream, fixed at construction (no lock needed to check it).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Conflated,
+    Journal,
 }
 
-fn journal_only(shared: &RwLock<SharedStreamState>, method: &str) -> PyResult<()> {
-    let guard = shared
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match guard.delivery {
-        Delivery::Journal(_) => Ok(()),
-        Delivery::Conflated(_) => Err(ConfigError::new_err(format!(
-            "{method} requires delivery=DeliveryMode.journal(capacity); this stream uses \
-             conflated delivery"
-        ))),
+impl From<CoreDeliveryMode> for Mode {
+    fn from(mode: CoreDeliveryMode) -> Self {
+        match mode {
+            CoreDeliveryMode::Conflated => Self::Conflated,
+            CoreDeliveryMode::Journal { .. } => Self::Journal,
+        }
     }
 }
 
@@ -244,6 +249,7 @@ enum ActorSlot {
 /// lossless journal when created with `DeliveryMode.journal(capacity)`.
 #[pyclass(module = "pyxoms")]
 pub struct MarketDataStream {
+    mode: Mode,
     shared: Arc<RwLock<SharedStreamState>>,
     version_tx: Arc<watch::Sender<u64>>,
     ready_tx: Arc<watch::Sender<ReadyState>>,
@@ -259,6 +265,7 @@ impl MarketDataStream {
         let (version_tx, _) = watch::channel(0u64);
         let (ready_tx, _) = watch::channel(ReadyState::Pending);
         Self {
+            mode: Mode::from(delivery),
             shared: Arc::new(RwLock::new(SharedStreamState::new(delivery))),
             version_tx: Arc::new(version_tx),
             ready_tx: Arc::new(ready_tx),
@@ -268,6 +275,21 @@ impl MarketDataStream {
                     initial_products,
                 },
             ))))),
+        }
+    }
+
+    /// Rejects a read method that belongs to the other delivery mode.
+    fn require_mode(&self, expected: Mode, method: &str) -> PyResult<()> {
+        match (expected, self.mode) {
+            (Mode::Journal, Mode::Conflated) => Err(ConfigError::new_err(format!(
+                "{method} requires delivery=DeliveryMode.journal(capacity); this stream uses \
+                 conflated delivery"
+            ))),
+            (Mode::Conflated, Mode::Journal) => Err(ConfigError::new_err(format!(
+                "{method} is not available with journal delivery; use drain_journal(), \
+                 wait_journal(), or journal()"
+            ))),
+            _ => Ok(()),
         }
     }
 
@@ -368,7 +390,7 @@ impl MarketDataStream {
 
     #[pyo3(signature = (timeout_ms=None))]
     fn wait_dirty(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<Py<PyAny>> {
-        conflated_only(&self.shared, "wait_dirty()")?;
+        self.require_mode(Mode::Conflated, "wait_dirty()")?;
         let timeout = timeout_ms.map(Duration::from_millis);
         cancel_safe_read(
             py,
@@ -381,13 +403,13 @@ impl MarketDataStream {
     }
 
     fn drain_dirty(&self) -> PyResult<Vec<ConflatedQuote>> {
+        self.require_mode(Mode::Conflated, "drain_dirty()")?;
         let mut guard = self
             .shared
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Delivery::Conflated(conflator) = &mut guard.delivery else {
-            drop(guard);
-            return conflated_only(&self.shared, "drain_dirty()").map(|()| Vec::new());
+            unreachable!("delivery mode is fixed at construction");
         };
         Ok(conflator
             .drain_dirty()
@@ -398,7 +420,7 @@ impl MarketDataStream {
 
     #[pyo3(signature = (max_entries=DEFAULT_MAX_ENTRIES))]
     fn drain_journal(&self, py: Python<'_>, max_entries: i64) -> PyResult<Py<PyAny>> {
-        journal_only(&self.shared, "drain_journal()")?;
+        self.require_mode(Mode::Journal, "drain_journal()")?;
         let max = positive_count("max_entries", max_entries)?;
         let entries = try_take(&self.shared, &|state| take_journal_or_terminal(state, max))
             .unwrap_or(Ok(Vec::new()))?;
@@ -412,7 +434,7 @@ impl MarketDataStream {
         timeout_ms: Option<u64>,
         max_entries: i64,
     ) -> PyResult<Py<PyAny>> {
-        journal_only(&self.shared, "wait_journal()")?;
+        self.require_mode(Mode::Journal, "wait_journal()")?;
         let max = positive_count("max_entries", max_entries)?;
         let timeout = timeout_ms.map(Duration::from_millis);
         cancel_safe_read(
@@ -427,7 +449,7 @@ impl MarketDataStream {
 
     #[pyo3(signature = (max_entries=DEFAULT_MAX_ENTRIES))]
     fn journal(&self, max_entries: i64) -> PyResult<JournalIterator> {
-        journal_only(&self.shared, "journal()")?;
+        self.require_mode(Mode::Journal, "journal()")?;
         Ok(JournalIterator {
             shared: Arc::clone(&self.shared),
             version_tx: Arc::clone(&self.version_tx),
@@ -604,7 +626,7 @@ impl MarketDataStream {
     }
 
     fn __anext__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        conflated_only(&self.shared, "async iteration over the stream")?;
+        self.require_mode(Mode::Conflated, "async iteration over the stream")?;
         cancel_safe_read(
             py,
             &self.shared,
@@ -674,12 +696,7 @@ enum ReadKind {
 impl ReadKind {
     /// Non-draining readiness: data to read, a fatal error, or a closed stream.
     fn is_ready(self, state: &SharedStreamState) -> bool {
-        let pending = match (self, &state.delivery) {
-            (Self::Dirty, Delivery::Conflated(conflator)) => conflator.dirty_count() > 0,
-            (Self::Journal(_), Delivery::Journal(journal)) => !journal.is_empty(),
-            _ => false,
-        };
-        pending || state.fatal_error.is_some() || state.closed
+        state.delivery.has_pending(self) || state.is_terminal()
     }
 }
 
@@ -1144,8 +1161,8 @@ async fn await_ready(mut ready_rx: watch::Receiver<ReadyState>) -> Result<(), Co
 fn take_dirty_or_terminal(
     state: &mut SharedStreamState,
 ) -> Option<Result<Vec<CoreConflatedQuote>, CoreWsError>> {
-    if let Delivery::Conflated(conflator) = &mut state.delivery {
-        if conflator.dirty_count() > 0 {
+    if state.delivery.has_pending(ReadKind::Dirty) {
+        if let Delivery::Conflated(conflator) = &mut state.delivery {
             return Some(Ok(conflator.drain_dirty()));
         }
     }
@@ -1158,8 +1175,8 @@ fn take_journal_or_terminal(
     state: &mut SharedStreamState,
     max: NonZeroUsize,
 ) -> Option<Result<Vec<CoreJournalEntry>, CoreWsError>> {
-    if let Delivery::Journal(journal) = &mut state.delivery {
-        if !journal.is_empty() {
+    if state.delivery.has_pending(ReadKind::Journal(max)) {
+        if let Delivery::Journal(journal) = &mut state.delivery {
             return Some(Ok(journal.drain(max)));
         }
     }
@@ -1167,13 +1184,10 @@ fn take_journal_or_terminal(
 }
 
 fn terminal<T>(state: &SharedStreamState) -> Option<Result<Vec<T>, CoreWsError>> {
-    if let Some(err) = &state.fatal_error {
-        return Some(Err(err.clone()));
+    if !state.is_terminal() {
+        return None;
     }
-    if state.closed {
-        return Some(Ok(Vec::new()));
-    }
-    None
+    Some(state.fatal_error.clone().map_or(Ok(Vec::new()), Err))
 }
 
 /// Runs `take` under the state lock and converts errors only after releasing it, so the GIL is
