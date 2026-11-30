@@ -4,6 +4,7 @@
 mod client;
 mod convert;
 mod errors;
+mod journal;
 mod runtime;
 mod stream;
 #[cfg(feature = "testing")]
@@ -13,7 +14,8 @@ mod types;
 use pyo3::prelude::*;
 
 use client::MarketDataClient;
-use stream::MarketDataStream;
+use journal::{DeliveryMode, MarketDataDelta, MarketDataEntry, SessionBoundary};
+use stream::{JournalIterator, MarketDataStream};
 use types::{
     BymaSettlementQuotes, CaucionCurve, CaucionSymbol, ConflatedQuote, Conflator, Credentials,
     Instrument, InstrumentCatalog, ParsedSymbol, ProductId, QuoteLevel, RetryPolicy, StreamEvent,
@@ -59,6 +61,11 @@ fn _pyxoms(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Conflator>()?;
     m.add_class::<MarketDataClient>()?;
     m.add_class::<MarketDataStream>()?;
+    m.add_class::<JournalIterator>()?;
+    m.add_class::<DeliveryMode>()?;
+    m.add_class::<MarketDataDelta>()?;
+    m.add_class::<MarketDataEntry>()?;
+    m.add_class::<SessionBoundary>()?;
 
     #[cfg(feature = "testing")]
     testing::register(py, m)?;

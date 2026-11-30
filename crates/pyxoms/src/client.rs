@@ -10,6 +10,7 @@ use xoms_core::types::ProductId as CoreProductId;
 
 use crate::convert::parse_symbol_products;
 use crate::errors::rest_err;
+use crate::journal::DeliveryMode;
 use crate::runtime::spawn_lazy_coro;
 use crate::stream::{MarketDataStream, StreamFactory};
 use crate::types::{InstrumentCatalog, ProductId, RetryPolicy, WsConfig, XomsConfig};
@@ -114,13 +115,14 @@ impl MarketDataClient {
         self.fetch_catalog_op(py, CatalogEndpoint::Details)
     }
 
-    #[pyo3(signature = (symbols=None, *, products=None, ws_config=None))]
+    #[pyo3(signature = (symbols=None, *, products=None, ws_config=None, delivery=None))]
     fn stream(
         &self,
         py: Python<'_>,
         symbols: Option<Vec<String>>,
         products: Option<Vec<Py<ProductId>>>,
         ws_config: Option<&WsConfig>,
+        delivery: Option<&DeliveryMode>,
     ) -> PyResult<MarketDataStream> {
         let mut initial_products: Vec<CoreProductId> = match symbols {
             Some(syms) => parse_symbol_products(&syms)?,
@@ -143,7 +145,11 @@ impl MarketDataClient {
             auth: Arc::clone(&self.auth),
         };
 
-        Ok(MarketDataStream::from_factory(factory, initial_products))
+        Ok(MarketDataStream::from_factory(
+            factory,
+            initial_products,
+            delivery.map(|mode| mode.to_core()).unwrap_or_default(),
+        ))
     }
 
     #[getter]

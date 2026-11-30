@@ -21,6 +21,7 @@ use xoms_core::ws::{WsConnection, WsFuture, WsMessage, WsTransport, WsTransportE
 use crate::client::MarketDataClient;
 use crate::convert::parse_symbol_products;
 use crate::errors::config_err;
+use crate::journal::DeliveryMode;
 use crate::runtime::spawn_lazy_coro;
 use crate::stream::{MarketDataStream, StreamFactory};
 use crate::types::{RetryPolicy, WsConfig, XomsConfig};
@@ -272,6 +273,7 @@ fn create_synthetic_client(
     wait_gate_before_frames=None,
     hold_open_gate=None,
     reconnect_frames=None,
+    delivery=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn create_synthetic_stream(
@@ -283,6 +285,7 @@ fn create_synthetic_stream(
     wait_gate_before_frames: Option<&SyntheticGate>,
     hold_open_gate: Option<&SyntheticGate>,
     reconnect_frames: Option<Vec<String>>,
+    delivery: Option<&DeliveryMode>,
 ) -> PyResult<MarketDataStream> {
     let config = synthetic_core_config()?;
     let http: Arc<dyn HttpTransport> = Arc::new(SyntheticHttpTransport {
@@ -345,6 +348,7 @@ fn create_synthetic_stream(
             sleeper,
         },
         initial_products,
+        delivery.map(|mode| mode.to_core()).unwrap_or_default(),
     ))
 }
 

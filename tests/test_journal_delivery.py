@@ -1,0 +1,294 @@
+"""Stage 5: opt-in journal delivery mode (ADR 0003) through the public Python API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC
+from decimal import Decimal
+
+import pytest
+
+from pyxoms import (
+    ConfigError,
+    DeliveryMode,
+    JournalEntry,
+    JournalOverflowError,
+    MarketDataEntry,
+    MarketDataStream,
+    ProductId,
+    SessionBoundary,
+    WsConfig,
+    WsError,
+)
+from pyxoms._pyxoms import _testing
+
+
+def _frame(symbol: str, market_data: dict[str, object], ts: int = 1_700_000_000) -> str:
+    return json.dumps(
+        {
+            "type": "Md",
+            "timestamp": ts,
+            "instrumentId": {"symbol": symbol, "marketId": "ROFX"},
+            "marketData": market_data,
+        }
+    )
+
+
+def _last(price: str, ts: int = 1_700_000_000) -> str:
+    return _frame("SYNA", {"LA": {"price": price, "size": "1"}}, ts)
+
+
+async def _collect(stream: MarketDataStream, count: int) -> list[JournalEntry]:
+    entries: list[JournalEntry] = []
+    while len(entries) < count:
+        batch = await stream.wait_journal(timeout_ms=2_000)
+        if not batch:
+            break
+        entries.extend(batch)
+    return entries
+
+
+async def _wait_closed(stream: MarketDataStream) -> None:
+    for _ in range(400):
+        if stream.is_closed:
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("stream did not close")
+
+
+def _journal_stream(
+    frames: list[str],
+    capacity: int,
+    *,
+    hold: _testing.SyntheticGate | None = None,
+    reconnect_frames: list[str] | None = None,
+) -> MarketDataStream:
+    return _testing.create_synthetic_stream(
+        frames,
+        symbols=["SYNA"],
+        ws_config=WsConfig(initial_backoff_ms=1, max_backoff_ms=1, jitter_ratio_pct=0),
+        hold_open_gate=hold,
+        reconnect_frames=reconnect_frames,
+        delivery=DeliveryMode.journal(capacity),
+    )
+
+
+def test_delivery_mode_value_objects_validate_capacity() -> None:
+    conflated = DeliveryMode.conflated()
+    journal = DeliveryMode.journal(8)
+
+    assert conflated.kind == "conflated"
+    assert conflated.capacity is None
+    assert journal.kind == "journal"
+    assert journal.capacity == 8
+    assert journal == DeliveryMode.journal(8)
+    assert journal != conflated
+    assert repr(journal) == "DeliveryMode.journal(capacity=8)"
+    assert repr(conflated) == "DeliveryMode.conflated()"
+    with pytest.raises(ConfigError):
+        DeliveryMode.journal(0)
+    with pytest.raises(ConfigError):
+        DeliveryMode.journal(-1)
+
+
+def test_journal_delivers_every_update_in_order_with_session_boundary() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        prices = ["100.10", "100.20", "100.30", "100.40", "100.50"]
+        stream = _journal_stream(
+            [_last(p, 1_700_000_000 + i) for i, p in enumerate(prices)], 64, hold=hold
+        )
+
+        async with stream:
+            entries = await _collect(stream, 1 + len(prices))
+            assert stream.journal_len == 0
+            assert stream.journal_high_watermark is not None
+            assert stream.journal_high_watermark >= 1
+            hold.release()
+
+        first = entries[0]
+        assert isinstance(first, SessionBoundary)
+        assert first.kind == "connected"
+        assert first.sequence == 1
+        assert first.at.tzinfo is UTC
+
+        market = [e for e in entries if isinstance(e, MarketDataEntry)]
+        # Conflated delivery would collapse these into the last price; the journal keeps all.
+        assert [e.delta.last.price for e in market if e.delta.last] == [Decimal(p) for p in prices]
+        assert [e.state.update_count for e in market] == [1, 2, 3, 4, 5]
+        assert [e.sequence for e in entries] == [1, 2, 3, 4, 5, 6]
+        assert all(e.received_at.tzinfo is UTC for e in market)
+        assert market[0].delta.instrument == ProductId("SYNA")
+
+    asyncio.run(run())
+
+
+def test_drain_journal_respects_max_entries_and_validates_it() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        stream = _journal_stream([_last("1.00"), _last("2.00"), _last("3.00")], 16, hold=hold)
+
+        async with stream:
+            for _ in range(400):
+                if stream.journal_len == 4:
+                    break
+                await asyncio.sleep(0.005)
+            first = stream.drain_journal(max_entries=2)
+            rest = stream.drain_journal()
+            with pytest.raises(ConfigError):
+                stream.drain_journal(max_entries=0)
+            with pytest.raises(ConfigError):
+                _ = stream.wait_journal(max_entries=0)
+            with pytest.raises(ConfigError):
+                stream.journal(max_entries=0)
+            hold.release()
+
+        assert [e.sequence for e in first] == [1, 2]
+        assert [e.sequence for e in rest] == [3, 4]
+
+    asyncio.run(run())
+
+
+def test_overflow_delivers_accepted_entries_then_raises_visible_error() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        stream = _journal_stream(
+            [_last("1.00"), _last("2.00"), _last("3.00"), _last("4.00")], 3, hold=hold
+        )
+        await stream.start()
+        await _wait_closed(stream)
+
+        accepted = stream.drain_journal()
+        assert [e.sequence for e in accepted] == [1, 2, 3]
+        assert isinstance(accepted[0], SessionBoundary)
+
+        with pytest.raises(JournalOverflowError) as exc:
+            stream.drain_journal()
+        err = exc.value
+        assert isinstance(err, WsError)
+        assert err.capacity == 3
+        assert err.last_accepted_sequence == 3
+        assert err.product == ProductId("SYNA")
+        assert "journal capacity of 3 entries exhausted" in str(err)
+        assert "drain the journal faster or increase its capacity" in str(err)
+
+        with pytest.raises(JournalOverflowError):
+            await stream.wait_journal(timeout_ms=50)
+        with pytest.raises(JournalOverflowError):
+            async for _batch in stream.journal():
+                pass
+
+        events = [e.kind for e in stream.drain_events()]
+        assert "journal_overflow" in events
+        assert stream.is_closed is True
+        hold.release()
+        await stream.close()
+
+    asyncio.run(run())
+
+
+def test_session_boundary_overflow_reports_no_product() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        # Connected + one update fill capacity 2; the Disconnected boundary overflows.
+        stream = _journal_stream([_last("1.00")], 2, hold=hold, reconnect_frames=[_last("2.00")])
+        await stream.start()
+        await _wait_closed(stream)
+
+        assert len(stream.drain_journal()) == 2
+        with pytest.raises(JournalOverflowError) as exc:
+            stream.drain_journal()
+        assert exc.value.product is None
+        assert "(rejected session boundary)" in str(exc.value)
+        hold.release()
+        await stream.close()
+
+    asyncio.run(run())
+
+
+def test_each_mode_only_exposes_its_own_read_path() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        conflated = _testing.create_synthetic_stream(
+            [_last("1.00")], symbols=["SYNA"], hold_open_gate=hold
+        )
+        assert conflated.journal_len is None
+        assert conflated.journal_high_watermark is None
+        with pytest.raises(ConfigError):
+            conflated.drain_journal()
+        with pytest.raises(ConfigError):
+            _ = conflated.wait_journal()
+        with pytest.raises(ConfigError):
+            conflated.journal()
+
+        journal_hold = _testing.SyntheticGate()
+        journal = _journal_stream([_last("1.00")], 8, hold=journal_hold)
+        async with journal:
+            with pytest.raises(ConfigError):
+                journal.drain_dirty()
+            with pytest.raises(ConfigError):
+                _ = journal.wait_dirty()
+            with pytest.raises(ConfigError):
+                async for _batch in journal:
+                    pass
+            await _collect(journal, 2)
+            # State accessors keep working in journal mode.
+            quote = journal.get_quote("SYNA")
+            assert quote is not None and quote.last is not None
+            assert quote.last.price == Decimal("1.00")
+            assert len(journal.snapshot()) == 1
+            journal_hold.release()
+        hold.release()
+
+    asyncio.run(run())
+
+
+def test_market_data_delta_distinguishes_omitted_and_cleared_books() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        frames = [
+            _frame(
+                "SYNA",
+                {
+                    "BI": [{"price": "99.00", "size": "5"}],
+                    "OF": [{"price": "101.00", "size": "5"}],
+                },
+            ),
+            _frame("SYNA", {"BI": []}),
+            _frame("SYNA", {"LA": {"price": "100.00", "size": "1"}}),
+        ]
+        stream = _journal_stream(frames, 16, hold=hold)
+        async with stream:
+            entries = await _collect(stream, 4)
+            hold.release()
+
+        snapshot, cleared, trade = [e for e in entries if isinstance(e, MarketDataEntry)]
+        assert snapshot.delta.bids is not None and len(snapshot.delta.bids) == 1
+        assert cleared.delta.bids == ()
+        assert cleared.delta.offers is None
+        assert cleared.state.bids == ()
+        assert len(cleared.state.offers) == 1
+        assert trade.delta.bids is None
+        assert trade.delta.last is not None and trade.delta.last.price == Decimal("100.00")
+
+    asyncio.run(run())
+
+
+def test_journal_iterator_stops_cleanly_on_close() -> None:
+    async def run() -> None:
+        hold = _testing.SyntheticGate()
+        stream = _journal_stream([_last("1.00"), _last("2.00")], 16, hold=hold)
+        seen: list[JournalEntry] = []
+        async with stream:
+            async for batch in stream.journal(max_entries=10):
+                seen.extend(batch)
+                if len(seen) >= 3:
+                    # Close while the socket is still open, so no disconnect is journaled.
+                    await stream.close()
+        hold.release()
+        assert [e.sequence for e in seen] == [1, 2, 3]
+        # A clean close is not an error: reads after it return no entries.
+        assert stream.drain_journal() == []
+
+    asyncio.run(run())

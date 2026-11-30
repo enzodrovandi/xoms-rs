@@ -9,9 +9,14 @@ from pyxoms._pyxoms import (
     ConflatedQuote,
     Conflator,
     Credentials,
+    DeliveryMode,
     Instrument,
     InstrumentCatalog,
+    JournalIterator,
+    JournalOverflowError,
     MarketDataClient,
+    MarketDataDelta,
+    MarketDataEntry,
     MarketDataStream,
     ParsedSymbol,
     ProductId,
@@ -19,6 +24,7 @@ from pyxoms._pyxoms import (
     QuoteLevel,
     RestError,
     RetryPolicy,
+    SessionBoundary,
     StreamEvent,
     TradePrint,
     WsConfig,
@@ -32,6 +38,9 @@ from pyxoms._pyxoms import (
 
 __version__: str = core_version()
 
+type JournalEntry = MarketDataEntry | SessionBoundary
+"""One journal entry: an ``Md`` update or a session boundary (``DeliveryMode.journal``)."""
+
 __all__ = [
     "AuthError",
     "BymaSettlementQuotes",
@@ -41,9 +50,15 @@ __all__ = [
     "ConflatedQuote",
     "Conflator",
     "Credentials",
+    "DeliveryMode",
     "Instrument",
     "InstrumentCatalog",
+    "JournalEntry",
+    "JournalIterator",
+    "JournalOverflowError",
     "MarketDataClient",
+    "MarketDataDelta",
+    "MarketDataEntry",
     "MarketDataStream",
     "ParsedSymbol",
     "ProductId",
@@ -51,6 +66,7 @@ __all__ = [
     "QuoteLevel",
     "RestError",
     "RetryPolicy",
+    "SessionBoundary",
     "StreamEvent",
     "TradePrint",
     "WsConfig",

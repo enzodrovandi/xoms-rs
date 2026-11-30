@@ -4,6 +4,8 @@ use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 
+use crate::types::ProductId;
+
 use xoms_core::error::{
     AuthError as CoreAuthError, ConfigError as CoreConfigError, ProtocolError as CoreProtocolError,
     RestError as CoreRestError, WsError as CoreWsError,
@@ -44,6 +46,12 @@ create_exception!(
     WsError,
     XomsError,
     "Redacted WebSocket lifecycle or transport error."
+);
+create_exception!(
+    pyxoms,
+    JournalOverflowError,
+    WsError,
+    "Journal delivery exhausted its bounded capacity; the stream was closed without dropping data."
 );
 
 fn build_err_with_attrs<E: pyo3::PyTypeInfo>(
@@ -144,6 +152,18 @@ pub fn ws_err(err: CoreWsError) -> PyErr {
             let msg = format!("WebSocket reconnect limit exhausted after {attempts} attempts");
             build_err_with_attrs::<WsError>(msg, move |_, val| val.setattr("attempts", attempts))
         }
+        CoreWsError::JournalOverflow(overflow) => {
+            let msg = overflow.to_string();
+            build_err_with_attrs::<JournalOverflowError>(msg, move |py, val| {
+                val.setattr("capacity", overflow.capacity)?;
+                val.setattr("last_accepted_sequence", overflow.last_accepted_sequence)?;
+                let product = match overflow.product {
+                    Some(product) => Py::new(py, ProductId::from(product))?.into_any(),
+                    None => py.None(),
+                };
+                val.setattr("product", product)
+            })
+        }
         other => WsError::new_err(other.to_string()),
     }
 }
@@ -161,11 +181,17 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let ws_ty = py.get_type::<WsError>();
     ws_ty.setattr("attempts", py.None())?;
 
+    let overflow_ty = py.get_type::<JournalOverflowError>();
+    overflow_ty.setattr("capacity", py.None())?;
+    overflow_ty.setattr("last_accepted_sequence", py.None())?;
+    overflow_ty.setattr("product", py.None())?;
+
     m.add("XomsError", py.get_type::<XomsError>())?;
     m.add("ConfigError", py.get_type::<ConfigError>())?;
     m.add("ProtocolError", py.get_type::<ProtocolError>())?;
     m.add("AuthError", auth_ty)?;
     m.add("RestError", rest_ty)?;
     m.add("WsError", ws_ty)?;
+    m.add("JournalOverflowError", overflow_ty)?;
     Ok(())
 }

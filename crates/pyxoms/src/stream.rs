@@ -1,6 +1,8 @@
-//! Background Tokio actor and cancel-safe `asyncio` conflated [`MarketDataStream`].
+//! Background Tokio actor and cancel-safe `asyncio` [`MarketDataStream`] with conflated or
+//! journal delivery.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -14,7 +16,11 @@ use tokio::task::JoinHandle;
 use xoms_core::clock::{Clock, Sleeper};
 use xoms_core::config::XomsConfig as CoreXomsConfig;
 use xoms_core::conflation::{ConflatedQuote as CoreConflatedQuote, Conflator as CoreConflator};
-use xoms_core::error::WsError as CoreWsError;
+use xoms_core::error::{JournalOverflow, WsError as CoreWsError};
+use xoms_core::journal::{
+    DeliveryMode as CoreDeliveryMode, Journal, JournalEntry as CoreJournalEntry,
+    SessionBoundaryKind,
+};
 use xoms_core::rest::AuthManager;
 use xoms_core::types::ProductId as CoreProductId;
 #[cfg(feature = "testing")]
@@ -25,7 +31,8 @@ use xoms_core::ws::{
 };
 
 use crate::convert::parse_symbol_products;
-use crate::errors::ws_err;
+use crate::errors::{ws_err, ConfigError};
+use crate::journal::{entries_to_py, positive_count};
 use crate::runtime::{spawn_lazy_coro, tokio_runtime, CatchUnwindFuture};
 use crate::types::{
     conflator_byma_settlements, conflator_caucion_curve, BymaSettlementQuotes, CaucionCurve,
@@ -35,6 +42,7 @@ use crate::types::{
 const MAX_STREAM_EVENTS: usize = 256;
 const CONTROL_CHANNEL_CAPACITY: usize = 64;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_MAX_ENTRIES: i64 = 1024;
 
 #[derive(Clone)]
 enum ReadyState {
@@ -82,8 +90,37 @@ impl StreamFactory {
     }
 }
 
+/// Delivery policy backing a stream; both variants keep the merged per-instrument state.
+enum Delivery {
+    Conflated(CoreConflator),
+    Journal(Journal),
+}
+
+impl Delivery {
+    fn new(mode: CoreDeliveryMode) -> Self {
+        match mode {
+            CoreDeliveryMode::Conflated => Self::Conflated(CoreConflator::new()),
+            CoreDeliveryMode::Journal { capacity } => Self::Journal(Journal::new(capacity)),
+        }
+    }
+
+    const fn conflator(&self) -> &CoreConflator {
+        match self {
+            Self::Conflated(conflator) => conflator,
+            Self::Journal(journal) => journal.conflator(),
+        }
+    }
+
+    const fn journal(&self) -> Option<&Journal> {
+        match self {
+            Self::Conflated(_) => None,
+            Self::Journal(journal) => Some(journal),
+        }
+    }
+}
+
 struct SharedStreamState {
-    conflator: CoreConflator,
+    delivery: Delivery,
     state: WsState,
     stats: CoreWsStats,
     pruned_products: BTreeSet<CoreProductId>,
@@ -93,10 +130,10 @@ struct SharedStreamState {
     closed: bool,
 }
 
-impl Default for SharedStreamState {
-    fn default() -> Self {
+impl SharedStreamState {
+    fn new(mode: CoreDeliveryMode) -> Self {
         Self {
-            conflator: CoreConflator::new(),
+            delivery: Delivery::new(mode),
             state: WsState::Disconnected,
             stats: CoreWsStats::default(),
             pruned_products: BTreeSet::new(),
@@ -106,9 +143,7 @@ impl Default for SharedStreamState {
             closed: false,
         }
     }
-}
 
-impl SharedStreamState {
     fn push_event(&mut self, event: StreamEvent) {
         if self.events.len() >= MAX_STREAM_EVENTS {
             self.events.pop_front();
@@ -121,6 +156,68 @@ impl SharedStreamState {
         self.state = client.state().clone();
         self.stats = *client.stats();
         self.pruned_products = client.pruned_products().clone();
+    }
+
+    /// Records a journal overflow as the stream's terminal error (ADR 0003, Decision 4).
+    fn record_overflow(&mut self, ready_tx: &watch::Sender<ReadyState>, overflow: JournalOverflow) {
+        let (symbol, market_id) = overflow.product.as_ref().map_or((None, None), |p| {
+            (Some(p.symbol.clone()), Some(p.market_id.clone()))
+        });
+        self.push_event(StreamEvent::new(
+            "journal_overflow",
+            symbol,
+            market_id,
+            Some(overflow.to_string()),
+        ));
+        let err = CoreWsError::JournalOverflow(overflow);
+        self.fatal_error = Some(err.clone());
+        self.closed = true;
+        transition_ready(ready_tx, ReadyState::Failed(err));
+    }
+
+    /// Records a session boundary in journal mode; returns `false` when it overflowed.
+    fn mark_boundary(
+        &mut self,
+        client: &WsClient,
+        ready_tx: &watch::Sender<ReadyState>,
+        kind: SessionBoundaryKind,
+    ) -> bool {
+        let Delivery::Journal(journal) = &mut self.delivery else {
+            return true;
+        };
+        match journal.mark_session_boundary(client.now_utc(), kind) {
+            Ok(()) => true,
+            Err(overflow) => {
+                self.record_overflow(ready_tx, overflow);
+                false
+            }
+        }
+    }
+}
+
+fn conflated_only(shared: &RwLock<SharedStreamState>, method: &str) -> PyResult<()> {
+    let guard = shared
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match guard.delivery {
+        Delivery::Conflated(_) => Ok(()),
+        Delivery::Journal(_) => Err(ConfigError::new_err(format!(
+            "{method} is not available with journal delivery; use drain_journal(), \
+             wait_journal(), or journal()"
+        ))),
+    }
+}
+
+fn journal_only(shared: &RwLock<SharedStreamState>, method: &str) -> PyResult<()> {
+    let guard = shared
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match guard.delivery {
+        Delivery::Journal(_) => Ok(()),
+        Delivery::Conflated(_) => Err(ConfigError::new_err(format!(
+            "{method} requires delivery=DeliveryMode.journal(capacity); this stream uses \
+             conflated delivery"
+        ))),
     }
 }
 
@@ -138,11 +235,12 @@ enum ActorSlot {
     Closed,
 }
 
-/// Async conflated WebSocket market data stream backed by a background Tokio actor.
+/// Async WebSocket market data stream backed by a background Tokio actor.
 ///
 /// The Tokio actor runs outside the Python GIL, continuously pumping the socket,
 /// replying to heartbeats, handling reconnects and anti-batch-poisoning, and merging
-/// partial deltas into a shared conflated quote table.
+/// partial deltas into a shared quote table. Delivery is conflated by default, or a bounded
+/// lossless journal when created with `DeliveryMode.journal(capacity)`.
 #[pyclass(module = "pyxoms")]
 pub struct MarketDataStream {
     shared: Arc<RwLock<SharedStreamState>>,
@@ -155,11 +253,12 @@ impl MarketDataStream {
     pub(crate) fn from_factory(
         factory: StreamFactory,
         initial_products: Vec<CoreProductId>,
+        delivery: CoreDeliveryMode,
     ) -> Self {
         let (version_tx, _) = watch::channel(0u64);
         let (ready_tx, _) = watch::channel(ReadyState::Pending);
         Self {
-            shared: Arc::new(RwLock::new(SharedStreamState::default())),
+            shared: Arc::new(RwLock::new(SharedStreamState::new(delivery))),
             version_tx: Arc::new(version_tx),
             ready_tx: Arc::new(ready_tx),
             actor: Arc::new(Mutex::new(ActorSlot::NotStarted(Some(Box::new(
@@ -268,6 +367,7 @@ impl MarketDataStream {
 
     #[pyo3(signature = (timeout_ms=None))]
     fn wait_dirty(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<Py<PyAny>> {
+        conflated_only(&self.shared, "wait_dirty()")?;
         let shared = Arc::clone(&self.shared);
         let version_rx = self.version_tx.subscribe();
         let timeout = timeout_ms.map(Duration::from_millis);
@@ -278,17 +378,81 @@ impl MarketDataStream {
         )
     }
 
-    fn drain_dirty(&self) -> Vec<ConflatedQuote> {
+    fn drain_dirty(&self) -> PyResult<Vec<ConflatedQuote>> {
+        conflated_only(&self.shared, "drain_dirty()")?;
         let mut guard = self
             .shared
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .conflator
+        let Delivery::Conflated(conflator) = &mut guard.delivery else {
+            return Ok(Vec::new());
+        };
+        Ok(conflator
             .drain_dirty()
             .into_iter()
             .map(ConflatedQuote::from)
-            .collect()
+            .collect())
+    }
+
+    #[pyo3(signature = (max_entries=DEFAULT_MAX_ENTRIES))]
+    fn drain_journal(&self, py: Python<'_>, max_entries: i64) -> PyResult<Py<PyAny>> {
+        journal_only(&self.shared, "drain_journal()")?;
+        let max = positive_count("max_entries", max_entries)?;
+        let entries = try_take(&self.shared, &|state| take_journal_or_terminal(state, max))
+            .unwrap_or(Ok(Vec::new()))?;
+        entries_to_py(py, entries)
+    }
+
+    #[pyo3(signature = (timeout_ms=None, max_entries=DEFAULT_MAX_ENTRIES))]
+    fn wait_journal(
+        &self,
+        py: Python<'_>,
+        timeout_ms: Option<u64>,
+        max_entries: i64,
+    ) -> PyResult<Py<PyAny>> {
+        journal_only(&self.shared, "wait_journal()")?;
+        let max = positive_count("max_entries", max_entries)?;
+        let shared = Arc::clone(&self.shared);
+        let version_rx = self.version_tx.subscribe();
+        let timeout = timeout_ms.map(Duration::from_millis);
+        spawn_lazy_coro(
+            py,
+            async move {
+                wait_for(&shared, version_rx, timeout, |state| {
+                    take_journal_or_terminal(state, max)
+                })
+                .await
+            },
+            entries_to_py,
+        )
+    }
+
+    #[pyo3(signature = (max_entries=DEFAULT_MAX_ENTRIES))]
+    fn journal(&self, max_entries: i64) -> PyResult<JournalIterator> {
+        journal_only(&self.shared, "journal()")?;
+        Ok(JournalIterator {
+            shared: Arc::clone(&self.shared),
+            version_tx: Arc::clone(&self.version_tx),
+            max_entries: positive_count("max_entries", max_entries)?,
+        })
+    }
+
+    #[getter]
+    fn journal_len(&self) -> Option<usize> {
+        let guard = self
+            .shared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.delivery.journal().map(Journal::len)
+    }
+
+    #[getter]
+    fn journal_high_watermark(&self) -> Option<usize> {
+        let guard = self
+            .shared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.delivery.journal().map(Journal::high_watermark)
     }
 
     fn snapshot(&self) -> Vec<ConflatedQuote> {
@@ -297,7 +461,8 @@ impl MarketDataStream {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
-            .conflator
+            .delivery
+            .conflator()
             .snapshot()
             .into_iter()
             .map(ConflatedQuote::from)
@@ -310,7 +475,8 @@ impl MarketDataStream {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
-            .conflator
+            .delivery
+            .conflator()
             .get_by_symbol(symbol)
             .cloned()
             .map(ConflatedQuote::from)
@@ -321,7 +487,7 @@ impl MarketDataStream {
             .shared
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conflator_byma_settlements(py, &guard.conflator, ticker)
+        conflator_byma_settlements(py, guard.delivery.conflator(), ticker)
     }
 
     fn caucion_curve(&self, py: Python<'_>, currency: &str) -> PyResult<CaucionCurve> {
@@ -329,7 +495,7 @@ impl MarketDataStream {
             .shared
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conflator_caucion_curve(py, &guard.conflator, currency)
+        conflator_caucion_curve(py, guard.delivery.conflator(), currency)
     }
 
     fn stats(&self) -> WsStats {
@@ -440,6 +606,7 @@ impl MarketDataStream {
     }
 
     fn __anext__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        conflated_only(&self.shared, "async iteration over the stream")?;
         let shared = Arc::clone(&self.shared);
         let version_rx = self.version_tx.subscribe();
         spawn_lazy_coro(
@@ -460,11 +627,55 @@ impl MarketDataStream {
             .shared
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        format!(
-            "MarketDataStream(closed={}, instruments={}, dirty={})",
-            guard.closed,
-            guard.conflator.len(),
-            guard.conflator.dirty_count()
+        match &guard.delivery {
+            Delivery::Conflated(conflator) => format!(
+                "MarketDataStream(closed={}, instruments={}, dirty={})",
+                guard.closed,
+                conflator.len(),
+                conflator.dirty_count()
+            ),
+            Delivery::Journal(journal) => format!(
+                "MarketDataStream(closed={}, instruments={}, journal_len={}, capacity={})",
+                guard.closed,
+                journal.conflator().len(),
+                journal.len(),
+                journal.capacity()
+            ),
+        }
+    }
+}
+
+/// Async iterator over journal batches returned by `MarketDataStream.journal()`.
+#[pyclass(module = "pyxoms")]
+pub struct JournalIterator {
+    shared: Arc<RwLock<SharedStreamState>>,
+    version_tx: Arc<watch::Sender<u64>>,
+    max_entries: NonZeroUsize,
+}
+
+#[pymethods]
+impl JournalIterator {
+    fn __aiter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __anext__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let shared = Arc::clone(&self.shared);
+        let version_rx = self.version_tx.subscribe();
+        let max = self.max_entries;
+        spawn_lazy_coro(
+            py,
+            async move {
+                let batch = wait_for(&shared, version_rx, None, |state| {
+                    take_journal_or_terminal(state, max)
+                })
+                .await?;
+                if batch.is_empty() {
+                    return Err(PyStopAsyncIteration::new_err(()));
+                }
+                Ok(batch)
+            },
+            entries_to_py,
         )
     }
 }
@@ -614,8 +825,14 @@ async fn run_stream_actor_inner(
     loop {
         match client.next_event_with_control(&mut control_rx).await {
             Ok(Some(notif)) => {
-                if apply_notification(&client, notif, &shared, &version_tx, &ready_tx) {
-                    break;
+                match apply_notification(&client, notif, &shared, &version_tx, &ready_tx) {
+                    Flow::Continue => {}
+                    Flow::Stop => break,
+                    Flow::Shutdown => {
+                        // Send a proper close frame instead of just dropping the client.
+                        client.shutdown().await;
+                        break;
+                    }
                 }
             }
             Ok(None) => {
@@ -630,14 +847,23 @@ async fn run_stream_actor_inner(
     }
 }
 
+/// What the actor loop does after applying one notification.
+enum Flow {
+    Continue,
+    /// The engine itself reached a terminal state.
+    Stop,
+    /// The stream decided to stop (journal overflow); the client must be shut down.
+    Shutdown,
+}
+
 fn apply_notification(
     client: &WsClient,
     notif: WsNotification,
     shared: &Arc<RwLock<SharedStreamState>>,
     version_tx: &Arc<watch::Sender<u64>>,
     ready_tx: &Arc<watch::Sender<ReadyState>>,
-) -> bool {
-    let mut closed = false;
+) -> Flow {
+    let mut flow = Flow::Continue;
     {
         let mut guard = shared
             .write()
@@ -646,14 +872,30 @@ fn apply_notification(
         match notif {
             WsNotification::MarketData(msg) => {
                 guard.stats = *client.stats();
-                guard.conflator.ingest(&msg);
+                let ingested = match &mut guard.delivery {
+                    Delivery::Conflated(conflator) => {
+                        conflator.ingest(&msg);
+                        Ok(())
+                    }
+                    Delivery::Journal(journal) => {
+                        journal.ingest(&msg, client.now_utc()).map(|_| ())
+                    }
+                };
+                if let Err(overflow) = ingested {
+                    guard.record_overflow(ready_tx, overflow);
+                    flow = Flow::Shutdown;
+                }
             }
             other => {
                 guard.sync_from_client(client);
                 match other {
                     WsNotification::Connected => {
                         guard.push_event(StreamEvent::new("connected", None, None, None));
-                        transition_ready(ready_tx, ReadyState::Connected);
+                        if guard.mark_boundary(client, ready_tx, SessionBoundaryKind::Connected) {
+                            transition_ready(ready_tx, ReadyState::Connected);
+                        } else {
+                            flow = Flow::Shutdown;
+                        }
                     }
                     WsNotification::Disconnected { reason } => {
                         guard.push_event(StreamEvent::new(
@@ -662,6 +904,10 @@ fn apply_notification(
                             None,
                             Some(reason.to_string()),
                         ));
+                        if !guard.mark_boundary(client, ready_tx, SessionBoundaryKind::Disconnected)
+                        {
+                            flow = Flow::Shutdown;
+                        }
                     }
                     WsNotification::MarketData(_) => unreachable!("handled above"),
                     WsNotification::ProductPruned { product, reason } => {
@@ -692,20 +938,20 @@ fn apply_notification(
                         guard.closed = true;
                         guard.push_event(StreamEvent::new("closed", None, None, None));
                         transition_ready(ready_tx, ReadyState::Closed);
-                        closed = true;
+                        flow = Flow::Stop;
                     }
                     WsNotification::FatalError(err) => {
                         guard.fatal_error = Some(err.clone());
                         guard.closed = true;
                         transition_ready(ready_tx, ReadyState::Failed(err));
-                        closed = true;
+                        flow = Flow::Stop;
                     }
                 }
             }
         }
     }
     bump_version(version_tx);
-    closed
+    flow
 }
 
 fn finish_closed(
@@ -773,32 +1019,74 @@ async fn await_ready(mut ready_rx: watch::Receiver<ReadyState>) -> Result<(), Co
     }
 }
 
-fn try_take_dirty_or_terminal(
-    shared: &Arc<RwLock<SharedStreamState>>,
-) -> Option<Result<Vec<CoreConflatedQuote>, PyErr>> {
-    let mut guard = shared
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.conflator.dirty_count() > 0 {
-        return Some(Ok(guard.conflator.drain_dirty()));
+/// Returns pending data first, then the terminal error, then an empty batch on clean close.
+fn take_dirty_or_terminal(
+    state: &mut SharedStreamState,
+) -> Option<Result<Vec<CoreConflatedQuote>, CoreWsError>> {
+    if let Delivery::Conflated(conflator) = &mut state.delivery {
+        if conflator.dirty_count() > 0 {
+            return Some(Ok(conflator.drain_dirty()));
+        }
     }
-    if let Some(err) = &guard.fatal_error {
-        return Some(Err(ws_err(err.clone())));
+    terminal(state)
+}
+
+/// Journal read semantics (ADR 0003, Decision 5): pending entries first, even after overflow or
+/// close; then the terminal error; then an empty batch on clean close.
+fn take_journal_or_terminal(
+    state: &mut SharedStreamState,
+    max: NonZeroUsize,
+) -> Option<Result<Vec<CoreJournalEntry>, CoreWsError>> {
+    if let Delivery::Journal(journal) = &mut state.delivery {
+        if !journal.is_empty() {
+            return Some(Ok(journal.drain(max)));
+        }
     }
-    if guard.closed {
+    terminal(state)
+}
+
+fn terminal<T>(state: &SharedStreamState) -> Option<Result<Vec<T>, CoreWsError>> {
+    if let Some(err) = &state.fatal_error {
+        return Some(Err(err.clone()));
+    }
+    if state.closed {
         return Some(Ok(Vec::new()));
     }
     None
 }
 
+/// Runs `take` under the state lock and converts errors only after releasing it, so the GIL is
+/// never requested while the lock is held.
+fn try_take<T>(
+    shared: &RwLock<SharedStreamState>,
+    take: &impl Fn(&mut SharedStreamState) -> Option<Result<Vec<T>, CoreWsError>>,
+) -> Option<Result<Vec<T>, PyErr>> {
+    let taken = {
+        let mut guard = shared
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        take(&mut guard)
+    };
+    taken.map(|result| result.map_err(ws_err))
+}
+
 async fn wait_dirty_impl(
+    shared: &Arc<RwLock<SharedStreamState>>,
+    version_rx: watch::Receiver<u64>,
+    timeout: Option<Duration>,
+) -> Result<Vec<CoreConflatedQuote>, PyErr> {
+    wait_for(shared, version_rx, timeout, take_dirty_or_terminal).await
+}
+
+async fn wait_for<T>(
     shared: &Arc<RwLock<SharedStreamState>>,
     mut version_rx: watch::Receiver<u64>,
     timeout: Option<Duration>,
-) -> Result<Vec<CoreConflatedQuote>, PyErr> {
+    take: impl Fn(&mut SharedStreamState) -> Option<Result<Vec<T>, CoreWsError>>,
+) -> Result<Vec<T>, PyErr> {
     let start = Instant::now();
     loop {
-        if let Some(result) = try_take_dirty_or_terminal(shared) {
+        if let Some(result) = try_take(shared, &take) {
             return result;
         }
 
@@ -816,7 +1104,7 @@ async fn wait_dirty_impl(
                 return Ok(Vec::new());
             }
         } else if version_rx.changed().await.is_err() {
-            return try_take_dirty_or_terminal(shared).unwrap_or(Ok(Vec::new()));
+            return try_take(shared, &take).unwrap_or(Ok(Vec::new()));
         }
     }
 }
