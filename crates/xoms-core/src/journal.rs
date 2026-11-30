@@ -218,7 +218,11 @@ impl Journal {
     }
 
     fn next_sequence(&mut self) -> u64 {
-        self.sequence = self.sequence.saturating_add(1);
+        // `u64` cannot realistically be exhausted; fail loudly instead of repeating a sequence.
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .expect("journal sequence overflowed u64");
         self.sequence
     }
 

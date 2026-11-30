@@ -18,7 +18,8 @@ use thiserror::Error;
 pub struct JournalOverflow {
     /// Configured logical journal capacity.
     pub capacity: usize,
-    /// Sequence of the last entry accepted before the overflow (`0` when none was accepted).
+    /// Sequence of the last entry accepted before the overflow (always `>= 1`, because an
+    /// overflow requires a full journal and capacity is non-zero).
     pub last_accepted_sequence: u64,
     /// Instrument of the rejected `Md` write, or `None` when a session boundary was rejected.
     pub product: Option<ProductId>,
