@@ -96,6 +96,9 @@ uv run --no-sync python benchmarks/compare_pure_python.py
 # 5. Smoke test manual opt-in contra reMarkets (fuera de CI; requiere .env local con XOMS_ENV=REMARKET)
 cargo test -p xoms-core --test remarkets_smoke -- --ignored --nocapture
 uv run python examples/remarkets_smoke.py
+
+# 6. Fuzzing guiado por cobertura opcional (requiere Rust nightly + llvm-tools-preview + cargo-fuzz)
+FUZZ_SECONDS=15 ./scripts/fuzz-smoke.sh
 ```
 
 ### Compilar e instalar una wheel

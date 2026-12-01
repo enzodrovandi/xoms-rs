@@ -62,9 +62,9 @@ Each milestone requires its corresponding QA layer before merging into `main`:
    - **Python FFI tests**: `tests/test_journal_delivery.py` (read semantics, `JournalOverflowError` attributes, mode guards, omitted vs cleared books).
    - **Regression guard**: conflated output must stay identical to the previous release for the same synthetic input; journal benches sit next to the conflation benches.
 
-### 4. Planned & Opt-In Out-of-CI Gates
+### 4. Opt-In Out-of-CI Gates
 
-- **Planned coverage-guided fuzzing (`cargo-fuzz` / `libFuzzer`, nightly, opt-in)**: Future nightly fuzzing targets over untrusted network parsers (`parse_inbound_frame`, `ParsedSymbol::parse`, REST catalog decoders) to complement `proptest` UTF-8 invariance checks (no `fuzz/` targets are currently shipped).
+- **Coverage-guided fuzzing (`cargo-fuzz` / `libFuzzer`, weekly & opt-in, Done)**: Implemented in `fuzz/` (`fuzz_inbound_frame`, `fuzz_symbol`, `fuzz_catalog`) with 100% synthetic seeds in `fuzz/seeds/`, local runner `./scripts/fuzz-smoke.sh`, and weekly workflow `.github/workflows/fuzz.yml`.
 - **Manual opt-in reMarkets smoke test (`#[ignore]`)**: Provided via `crates/xoms-core/tests/remarkets_smoke.rs` (`#[ignore]`, enforcing `XOMS_ENV=REMARKET`) and `examples/remarkets_smoke.py`, run manually by maintainers with local `.env` credentials—never run in CI and never logging/committing real quotes or tokens—to catch upstream Primary/xOMS wire-protocol changes early.
 
 ## Consequences

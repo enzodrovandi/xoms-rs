@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Coverage-guided `cargo-fuzz` targets (`fuzz_inbound_frame`, `fuzz_symbol`, `fuzz_catalog`) in `fuzz/` with 100% synthetic seeds, `./scripts/fuzz-smoke.sh`, and weekly `.github/workflows/fuzz.yml`.
+
 ### Changed
 - Unified `.github/workflows/release.yml` version/changelog validation and GitHub Release preparation into a tested `scripts/release_helper.py` CLI.
 - Expanded static QA coverage: `ruff` and `mypy --strict` now cover `benchmarks/` and `scripts/release_helper.py`, and `deny.toml` checks all five release wheel targets.

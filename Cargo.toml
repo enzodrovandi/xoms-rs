@@ -4,6 +4,7 @@ members = [
     "crates/xoms-core",
     "crates/pyxoms",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.2.0"

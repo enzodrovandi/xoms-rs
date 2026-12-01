@@ -26,3 +26,8 @@ __pycache__/
 /.engram/
 /.codegraph/
 /.claude/settings.local.json
+
+# Fuzzing build, mutable corpus, and crash artifacts (seed corpus in fuzz/seeds/ is tracked)
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/

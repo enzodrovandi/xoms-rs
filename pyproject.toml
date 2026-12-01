@@ -41,6 +41,7 @@ build-backend = "maturin"
 manifest-path = "crates/pyxoms/Cargo.toml"
 python-source = "python"
 module-name = "pyxoms._pyxoms"
+exclude = ["fuzz/**"]
 
 [tool.ruff]
 line-length = 100
