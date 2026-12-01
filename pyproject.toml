@@ -45,7 +45,7 @@ module-name = "pyxoms._pyxoms"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["python", "tests", "examples"]
+src = ["python", "tests", "examples", "benchmarks", "scripts"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
@@ -53,7 +53,7 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.mypy]
 strict = true
 mypy_path = "python"
-files = ["python", "tests", "examples"]
+files = ["python", "tests", "examples", "benchmarks", "scripts/release_helper.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

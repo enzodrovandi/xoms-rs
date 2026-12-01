@@ -34,37 +34,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Verify version parity across Cargo, pyproject, and tag
-        run: |
-          python - <<'PY'
-          import os, tomllib
-          with open("pyproject.toml", "rb") as f:
-              py_ver = tomllib.load(f)["project"]["version"]
-          with open("Cargo.toml", "rb") as f:
-              cargo_ver = tomllib.load(f)["workspace"]["package"]["version"]
-          with open("crates/pyxoms/Cargo.toml", "rb") as f:
-              crate_ver = tomllib.load(f)["dependencies"]["xoms-core"]["version"]
-          assert py_ver == cargo_ver == crate_ver, (
-              f"version mismatch: pyproject={py_ver} workspace={cargo_ver} xoms-core-dep={crate_ver}"
-          )
-          ref = os.environ.get("GITHUB_REF", "")
-          ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          if ref.startswith("refs/tags/v"):
-              expected = f"v{py_ver}"
-              assert ref_name == expected, f"tag {ref_name!r} does not match package version {expected!r}"
-              # Fail before any publish if the release notes would be missing or empty.
-              section, found = [], False
-              with open("CHANGELOG.md", encoding="utf-8") as f:
-                  for line in f:
-                      if line.startswith("## ["):
-                          if found:
-                              break
-                          found = line.startswith(f"## [{py_ver}]")
-                      elif found:
-                          section.append(line)
-              assert found, f"CHANGELOG.md has no '## [{py_ver}]' section"
-              assert "".join(section).strip(), f"CHANGELOG.md section '## [{py_ver}]' is empty"
-          print(f"version verified: {py_ver} (ref={ref_name or ref})")
-          PY
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: python scripts/release_helper.py verify --ref "$REF" --ref-name "$REF_NAME"
 
   linux:
     name: Linux (${{ matrix.target }})
@@ -229,6 +202,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: wheels-*
@@ -238,40 +214,52 @@ jobs:
         with:
           name: sdist
           path: dist
-      - name: Extract release notes from CHANGELOG
-        env:
-          TAG: ${{ github.ref_name }}
-          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-        run: |
-          version="${TAG#v}"
-          awk -v hdr="## [${version}]" '
-            index($0, hdr) == 1 { found = 1; next }
-            found && /^## \[/ { exit }
-            found { print }
-          ' CHANGELOG.md \
-            | sed "s#](docs/#](${REPO_URL}/blob/${TAG}/docs/#g" > release-notes.md
-          if ! grep -q '[^[:space:]]' release-notes.md; then
-            echo "::error::CHANGELOG.md has no section for ${version}"
-            exit 1
-          fi
-      - name: Create release
+      - name: Prepare release notes and channel
+        id: prep
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; skipping."
-            exit 0
-          fi
-          # PEP 440 pre-releases (a/b/rc/dev) carry letters in the version.
-          if [[ "${TAG#v}" =~ [a-zA-Z] ]]; then
-            channel=(--prerelease --latest=false)
-          else
-            channel=(--latest)
-          fi
-          gh release create "$TAG" dist/*.whl dist/*.tar.gz \
+          gh release list \
             --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            "${channel[@]}" \
-            --title "$TAG" \
-            --notes-file release-notes.md
+            --exclude-drafts \
+            --exclude-pre-releases \
+            --limit 100 \
+            --json tagName \
+            --jq '.[].tagName' > existing-tags.txt
+          python scripts/release_helper.py prepare-release \
+            --tag "$TAG" \
+            --repo-url "$REPO_URL" \
+            --existing-tags-file existing-tags.txt \
+            --notes-out release-notes.md \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ steps.prep.outputs.prerelease }}
+          MAKE_LATEST: ${{ steps.prep.outputs.make_latest }}
+        run: |
+          if [[ "$PRERELEASE" == "true" ]]; then
+            channel=(--prerelease --latest=false)
+          elif [[ "$MAKE_LATEST" == "true" ]]; then
+            channel=(--latest)
+          else
+            channel=(--latest=false)
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.whl dist/*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              "${channel[@]}" \
+              --title "$TAG" \
+              --notes-file release-notes.md
+          else
+            gh release create "$TAG" dist/*.whl dist/*.tar.gz \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              "${channel[@]}" \
+              --title "$TAG" \
+              --notes-file release-notes.md
+          fi

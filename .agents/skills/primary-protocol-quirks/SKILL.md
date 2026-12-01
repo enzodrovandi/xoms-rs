@@ -25,7 +25,7 @@ Load this skill before implementing or modifying Primary/xOMS authentication, ca
 | Scenario | Required Behavior |
 |---|---|
 | `Md` message payload format | Support both current object format (`BI`/`OF`/`LA`) and legacy `marketData.entries[]`; track `has_bids`/`has_offers` so conflation retains omitted books and clears only on explicit `[]`. |
-| BYMA cauciones (`PESOS`/`DOLAR`) | Classify `MERV - XMEV - <PESOS\|DOLAR> - <1..=365>D` into `InstrumentKind::BymaCaucion` (`caucion::CaucionSymbol`); keep non-standard `MERV` rows as `parsed_symbol: None` so wire `Md`/`smd` never breaks. |
+| BYMA cauciones (`PESOS`/`DOLAR`/`CABLE`) & `BymaOther` | Classify `MERV - XMEV - <PESOS\|DOLAR\|CABLE> - <1..=365>D` into `InstrumentKind::BymaCaucion` (`caucion::CaucionSymbol`); classify recognized non-core BYMA suffixes (`72hs`, `T0`, `T1`, `T2`, `CN`, `PL`) into `InstrumentKind::BymaOther` without collapsing `CI`/`24hs`/`48hs`; keep other non-standard `MERV` rows as `parsed_symbol: None` so wire `Md`/`smd` never breaks. |
 | Index symbols (`DLR/SPOT`, `DOLAR/MTR`) | Subscribe `INDEX_MD_ENTRIES` (includes `IV`); fall back `last` to `IV` when `LA` is absent. |
 | `status: ERROR` missing product | Deduplicate `smd` products preserving order; parse `<SYM>:<MKT>`, prune ONLY if present in `requested_set` (route unrequested symbols to `ServerError`), resend remaining batch symbols without dropping WS, and clear stale queued outbound frames if a socket write fails. |
 | `WS auth & reconnect` | Fail fast on REST `AuthError::Unauthorized` (never backoff-loop invalid credentials); on WS HTTP `401` (`WsTransportError::Unauthorized`), perform a single `invalidate_if_matches` + refresh before backoff; apply bounded WS connect timeouts (`DEFAULT_WS_CONNECT_TIMEOUT`). |

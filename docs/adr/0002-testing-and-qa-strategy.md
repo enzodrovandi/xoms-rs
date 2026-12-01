@@ -64,11 +64,11 @@ Each milestone requires its corresponding QA layer before merging into `main`:
 
 ### 4. Planned & Opt-In Out-of-CI Gates
 
-- **Planned coverage-guided fuzzing (`cargo-fuzz` / `libFuzzer`, nightly, opt-in)**: Future nightly fuzzing targets over untrusted network parsers (`parse_inbound_frame`, `ParsedSymbol::parse`, REST catalog decoders) to complement `proptest` UTF-8 invariance checks (no `fuzz/` targets are currently shipped in `0.1.x`).
+- **Planned coverage-guided fuzzing (`cargo-fuzz` / `libFuzzer`, nightly, opt-in)**: Future nightly fuzzing targets over untrusted network parsers (`parse_inbound_frame`, `ParsedSymbol::parse`, REST catalog decoders) to complement `proptest` UTF-8 invariance checks (no `fuzz/` targets are currently shipped).
 - **Manual opt-in reMarkets smoke test (`#[ignore]`)**: Provided via `crates/xoms-core/tests/remarkets_smoke.rs` (`#[ignore]`, enforcing `XOMS_ENV=REMARKET`) and `examples/remarkets_smoke.py`, run manually by maintainers with local `.env` credentials—never run in CI and never logging/committing real quotes or tokens—to catch upstream Primary/xOMS wire-protocol changes early.
 
 ## Consequences
 
 - Contributors and AI agents share an explicit per-stage Definition of Done in both code and tests.
 - `./scripts/ci-local.sh` remains fast, offline, and deterministic with zero wall-clock sleeps or live broker dependencies.
-- High-cost verification (`cargo-fuzz`, manual reMarkets smoke checks) stays isolated from standard PR CI while protecting the `v0.1.0` release boundary.
+- High-cost verification (`cargo-fuzz`, manual reMarkets smoke checks) stays isolated from standard PR CI while protecting release boundaries.

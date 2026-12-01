@@ -19,5 +19,7 @@ def test_public_exports_and_exception_hierarchy() -> None:
         pyxoms.AuthError,
         pyxoms.RestError,
         pyxoms.WsError,
+        pyxoms.JournalOverflowError,
     ):
         assert issubclass(exc_cls, XomsError)
+    assert issubclass(pyxoms.JournalOverflowError, pyxoms.WsError)

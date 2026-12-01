@@ -35,8 +35,8 @@ See [ADR 0002](docs/adr/0002-testing-and-qa-strategy.md) for the per-stage testi
 - **Never commit or paste real exchange market data, broker catalogs, account identifiers, passwords, or auth tokens** into tests, fixtures, issues, or pull requests.
 - Exchanges and brokers restrict redistribution of live/historical market data and catalogs. All fixtures and tests must be 100% synthetic.
 
-### 2. Scope Discipline (v0.1 MVP)
-- `v0.1` is strictly **Market Data only**. Do not add order routing endpoints (`newSingleOrder`, cancellations, replacements, or order-routing WS frames).
+### 2. Scope Discipline
+- Scope is strictly **Market Data only** until an explicit order-routing ADR. Do not add order routing endpoints (`newSingleOrder`, cancellations, replacements, or order-routing WS frames).
 - Keep `xoms-core` free of Python dependencies and keep `rustls` instead of OpenSSL (`openssl-sys` is banned in `deny.toml`).
 - Represent prices, sizes, and monetary values with `Decimal` — never `f64`.
 

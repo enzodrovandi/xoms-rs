@@ -32,7 +32,7 @@ Load this skill when integrating `xoms-rs` (Rust) or `pyxoms` (Python) into a do
 
 ## Execution Steps
 
-1. Inspect `llms.txt` in `xoms-rs` for the current implemented public surface vs planned stages.
+1. Inspect `llms.txt` in `xoms-rs` for the current implemented public surface and invariants.
 2. Define a narrow gateway `Protocol` or Rust trait owned by the consuming application.
 3. Implement a thin adapter class translating `pyxoms` / `xoms_core` outputs into host domain models (see `examples/adapter_pattern.py`).
 4. Verify host type checks (`mypy --strict` / `cargo clippy`) and unit tests with a fake gateway implementation.
@@ -46,6 +46,6 @@ Return:
 
 ## References
 
-- `llms.txt` — concise machine contract of implemented and planned APIs.
+- `llms.txt` — concise machine contract of implemented public APIs and invariants.
 - `examples/adapter_pattern.py` — runnable reference adapter for Python hosts.
 - `docs/adr/0001-mvp-scope-and-stack.md` — architecture boundaries and guarantees.
